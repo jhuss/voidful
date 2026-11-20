@@ -7,7 +7,7 @@ Configuration files are shell-sourceable and use a function-based approach for p
 ```bash
 TARGET_DISK="/dev/sda"           # Target disk for installation
 TARGET_DIR="/mnt"                # Mount point for root partition
-END_ACTION="shutdown"            # shutdown, reboot, script, func, none
+END_ACTION="shutdown"            # shutdown, reboot, none
 BOOTLOADER="grub"                # "grub" or "none"
 SWAP_TYPE="partition"            # "partition", "file", or "none"
 SWAP_SIZE="4G"                   # Swap size (partition or file)
@@ -149,7 +149,7 @@ TEXTCONSOLE="0"
 |---|---|---|---|
 | `HOSTNAME` | No | `voidful` | System hostname |
 | `LOCALE` | No | `en_US.UTF-8` | System locale |
-| `KEYMAP` | No | `us` | Console keymap |
+| `KEYMAP` | No | `us` | Console keymap (persisted in `/etc/rc.conf`; applied at boot by `core-services/03-console-setup.sh` via `loadkeys`) |
 | `TIMEZONE` | No | `""` (system default) | Timezone name under /usr/share/zoneinfo |
 | `ROOT_PASS` | No | skipped (not set) | Root password (env var or config; no interactive prompt) |
 | `CREATE_USER` | No | `no` | `yes` or `no` — whether to create a regular user |
@@ -183,7 +183,7 @@ See `docs/user_config.md` for complete sudo configuration details.
 2. `END_ACTION` must be one of: `shutdown`, `reboot`, `script`, `func`, `none`. **Not validated during config load** — an unknown value is only caught in the end-action stage (exit code `9`)
 3. `SWAP_TYPE` must be one of: `partition`, `file`, or `none`
 4. `SWAP_SIZE` is used when `SWAP_TYPE` is `"partition"` or `"file"`; it is ignored when `SWAP_TYPE` is `"none"`
-5. At least one of `LUKS_PASSPHRASE` or `LUKS_KEYFILE` must be exported when any partition has `--luks "yes"` (both can be set for passphrase + keyfile fallback)
+5. At least one of `LUKS_PASSPHRASE` or `LUKS_KEYFILE` must be exported when any partition has `--luks "yes"` (both can be set for passphrase + keyfile fallback). With 2+ LUKS partitions, a LUKS root, `LUKS_PASSPHRASE` set and `LUKS_KEYFILE` unset, the installer runs in **single-prompt mode**: the boot prompt appears once instead of once per partition (see `docs/luks.md`)
 6. At least one partition must be mounted at `/`
 7. UEFI systems require a vfat partition mounted at `/boot/efi`
 8. Partition sizes must be valid (positive integers with optional `+` prefix and M/G/T suffix, or empty for remaining)
@@ -207,8 +207,11 @@ When `SWAP_TYPE="partition"`, the partitioning stage checks (via `_adjust_partit
 The `ENABLED_SERVICES` variable is a comma-separated string of runit service names. During service enabling, the string is split on commas into a bash array. It is parsed in `lib/chroot_tasks.sh` during the chroot configuration phase (AGENTS.md Pipeline Step 5b), not during config validation. Service names are not validated at config load.
 
 **Execution (inside chroot):**
-- Services are enabled by symlinking: `ln -s /etc/sv/<service> /var/service/<service>` (dangling symlinks removed first; `/var/service` created if missing)
-- A service with no matching directory in `/etc/sv/` causes the `ln` to fail, which is logged but non-fatal
+- The stock runit layout is restored: the live image's real (unwatched) `/var/service` directory is replaced with the stock symlink `/var/service -> ../run/runit/runsvdir/current`, and `/etc/runit/runsvdir/default` is ensured to exist
+- Services are enabled by symlinking into the watched runsvdir: `ln -sfn /etc/sv/<service> /etc/runit/runsvdir/default/<service>`
+- A service with no matching directory in `/etc/sv/` is warned about and skipped (non-fatal)
+
+**Note (live-ISO clone):** User services are added to the watched `default` runsvdir alongside the 12-service live base set; the stock `/var/service` symlink is restored so post-boot manual enable/disable via `/var/service` works.
 
 ## Parsing & Validation Flow
 

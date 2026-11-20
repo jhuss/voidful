@@ -24,7 +24,7 @@ Set inside the target by writing `LANG=${LOCALE}` to `/etc/locale.conf` (no gene
 
 ### Keymap
 
-Set inside the target using `loadkeys` (run with `|| true` inside the chroot; failure is non-fatal). Persistence across reboots is the write of `KEYMAP=${KEYMAP}` to `/etc/vconsole.conf` (Void Linux does use `/etc/vconsole.conf`; no runit service or `/etc/profile.d/` entry is created).
+Persisted in the target's `/etc/rc.conf` as `KEYMAP=${KEYMAP}` (replacing the existing `#KEYMAP=...` line, appended when absent). At boot, the runit stage 1 script sources `/etc/rc.conf` and `core-services/03-console-setup.sh` applies the value with `loadkeys -q -u ${KEYMAP}`. `/etc/vconsole.conf` is a systemd mechanism — nothing reads it on Void, so it is not written. The value is not validated by the installer; it must be a valid `loadkeys` keymap name (verify on the installed system with `loadkeys <name>`; e.g. `us`, `es`, `la-latin1`).
 
 ### Timezone
 
@@ -167,7 +167,7 @@ All configuration steps inside the chroot environment, in order:
 | 2 | Copy /etc/skel files | Copy dotfiles and non-dotfiles to root home |
 | 3 | Set hostname | Write to `/etc/hostname` |
 | 4 | Configure locale | Generate and set locale via `/etc/locale.conf` |
-| 5 | Configure keymap | Set via `loadkeys` and persist |
+| 5 | Configure keymap | Persist `KEYMAP=` in `/etc/rc.conf` (applied at boot by `core-services/03-console-setup.sh`) |
 | 6 | Configure timezone | `ln -sf /usr/share/zoneinfo/${TIMEZONE} /etc/localtime` (only when TIMEZONE is set) |
 | 7 | Set issue file | Write custom `/etc/issue` content |
 | 8 | Set root password | Via `chpasswd -c SHA512` (skipped with a log message when `ROOT_PASS` is unset) |
@@ -175,11 +175,13 @@ All configuration steps inside the chroot environment, in order:
 | 10 | Set user password | Via `chpasswd -c SHA512` (skipped with a log message when `USER_PASS` is unset) |
 | 11 | Configure sudo | Always `/etc/sudoers.d/wheel` (`%wheel ALL=(ALL) SETENV: ALL`) |
 | 12 | Configure network | DHCP or static setup |
-| 13 | Enable runit services | Ensure `/var/service` exists (create it if absent or a dangling symlink), then `ln -s /etc/sv/<svc> /var/service/<svc>` for each service |
+| 13 | Enable runit services | Replace the live image's real (unwatched) `/var/service` directory with the stock symlink `/var/service -> ../run/runit/runsvdir/current` (recreated on every boot by the stage-2 script), then `ln -sfn /etc/sv/<svc> /etc/runit/runsvdir/default/<svc>` for each service in `ENABLED_SERVICES` (missing `/etc/sv/<svc>` → warn, non-fatal). The live default runsvdir (12 services) is preserved. |
 | 14 | Copy LUKS keyfile | Copy keyfile to `/etc/cryptsetup-keys/` (LUKS only) |
-| 15 | Configure crypttab | Write `/etc/crypttab` entries for LUKS partitions |
-| 16 | Rebuild initramfs | dracut with appropriate flags (LUKS or non-LUKS) |
-| 17 | Install GRUB + Configure terminal | `grub-install` + `grub-mkconfig` + terminal settings |
+| 14b | Write shared LUKS keyfile | Single-prompt mode only: write `LUKS_PASSPHRASE` to `/etc/cryptsetup-keys/luks-shared.key` (`0400`) so all partitions unlock with one boot prompt (LUKS only) |
+| 15 | Configure crypttab | Write `/etc/crypttab` entries for LUKS partitions (keyfile column: shared keyfile in single-prompt mode, user keyfile in keyfile mode, `none` otherwise) |
+| 15b | Generate LUKS boot files | Stage the two voidful udev rules (`69-voidful-blkid.rules`, `71-voidful-dm-uuid.rules`) in `.voidful-dracut/` in **all** LUKS modes, plus — single-prompt mode only (`_luks_single_prompt`) — the udev rule, unlock script, and `finished` hook (LUKS only; see `docs/luks.md`) |
+| 16 | Rebuild initramfs | `dracut --force --add crypt --add-drivers ahci` (+ `dracut -i` includes of all staged files) or `dracut --no-hostonly --force` (non-LUKS) |
+| 17 | Install GRUB + Configure terminal | `grub-install` + `grub-mkconfig` + terminal settings (UEFI: `/EFI/BOOT` fallback, NVRAM verification, Secure Boot detection — see "UEFI Boot Hardening") |
 | 18 | Create swap file | `fallocate` + `mkswap` + `swapon` (if `SWAP_TYPE="file"`) |
 | 19 | Set btrfs default subvolume | Resolve the named subvolume's numeric ID via `btrfs subvolume list /`, then `btrfs subvolume set-default <numeric-id> /` (for a btrfs root defined with `--subvol`, LUKS or not). `set-default` requires the numeric ID, not the name. |
 | 20 | Generate fstab | Write `/etc/fstab` with UUIDs and mount options |
@@ -209,7 +211,7 @@ Write `/etc/issue` from `CHROOT_ISSUE_MESSAGE` (config `ISSUE_MESSAGE`), falling
 The installer preserves all existing settings in `/etc/default/grub` and only updates what's needed:
 
 - **`GRUB_TERMINAL_OUTPUT`**: Set to `console` only when `TEXTCONSOLE` is a truthy value (`1`/`yes`/`true`/`on`); otherwise left at its default (text + console combined)
-- **`GRUB_CMDLINE_LINUX`**: For LUKS systems, set to one `cryptdevice=UUID=<uuid>:luks-<name>` parameter per LUKS partition, plus `root=/dev/mapper/luks-root` when the root partition is LUKS, plus `rootflags=subvol=<subvol>` when the root is a btrfs subvolume (without it the kernel mounts the empty top-level subvolume) (preserves any existing args like `quiet`). Every LUKS partition needs its own `cryptdevice` parameter — the initramfs only decrypts partitions listed there.
+- **`GRUB_CMDLINE_LINUX`**: For LUKS systems, set to `rd.luks.uuid=<uuid> rd.luks.name=<uuid>=luks-<name>` for each LUKS partition that dracut should unlock (all of them in per-device mode — **only the root** in single-prompt mode, where the non-root partitions are unlocked by the staged unlock script), plus `root=/dev/mapper/luks-root` when the root partition is LUKS, plus `rootflags=subvol=<subvol>` when the root is a btrfs subvolume (without it the kernel mounts the empty top-level subvolume) (preserves any existing args like `quiet`). The initramfs only decrypts partitions with an `rd.luks.uuid` entry — single-prompt mode deliberately omits the non-root ones so the boot prompt appears once. See `docs/luks.md` for the full mechanism.
 
 `GRUB_TERMINAL_OUTPUT` is forced to `console` (text-mode) only when `TEXTCONSOLE` is a truthy value (`1`, `yes`, `true`, or `on`); otherwise it is left at its default (text + console combined):
 
@@ -223,11 +225,19 @@ if [[ "${TEXTCONSOLE:-no}" =~ ^(yes|1|true|on)$ ]]; then
     fi
 fi
 
-# For LUKS systems, add cryptdevice (one per LUKS partition) + root=/dev/mapper/luks-root to kernel cmdline
+# For LUKS systems, add rd.luks parameters + root=/dev/mapper/luks-root to kernel cmdline
 if _has_luks_partitions; then
-    sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=xxx:luks-root cryptdevice=UUID=yyy:luks-home root=/dev/mapper/luks-root\"|" /etc/default/grub
+    sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"rd.luks.uuid=xxx rd.luks.name=xxx=luks-root root=/dev/mapper/luks-root\"|" /etc/default/grub
 fi
 ```
+
+### UEFI Boot Hardening (after `grub-install`)
+
+For UEFI targets, after a successful `grub-install`, the installer performs three checks that make the installed disk discoverable by real firmware and surface a common silent failure mode (the firmware reporting "no bootable OS" at first boot):
+
+1. **`/EFI/BOOT` fallback guarantee.** `grub-install` 2.12 installs only the vendor directory (`EFI/void_grub/grubx64.efi` or `grubi386.efi`) and does **not** create the standard firmware fallback path. If `/boot/efi/EFI/BOOT/BOOTX64.EFI` (or `BOOTIA32.EFI` on 32-bit firmware) is missing, the installer copies the vendor file there. This matters because a firmware that cannot use the NVRAM entry (e.g. Secure Boot rejecting the unsigned image) falls back to `/EFI/BOOT/BOOTX64.EFI` — without it, the disk is unbootable with no diagnostic.
+2. **NVRAM entry verification.** `grub-install` creates the NVRAM boot entry only when it can reach `efivarfs`; the chroot-prep `efivarfs` mount tolerates failure (`|| true`), so the entry can be silently absent. The installer runs `efibootmgr` inside the chroot and warns if the `void_grub` entry is not present.
+3. **Secure Boot detection.** The installer reads the `SecureBoot` EFI variable from the mounted `efivarfs` (efivarfs layout: `[4-byte attributes][data]`; first data byte `0x01` = enabled) and logs a prominent warning when Secure Boot is on: voidful installs **unsigned** GRUB, which a Secure Boot firmware refuses to load, producing the "no bootable OS" failure. There is no offline remedy (signing GRUB or shipping shim requires a key or network access), so the user must disable Secure Boot in the firmware settings before the first boot.
 
 ### Step 19: Set Btrfs Default Subvolume
 

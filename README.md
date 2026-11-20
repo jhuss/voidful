@@ -168,7 +168,7 @@ Environment variables act as a fallback for values the config file does not set.
 | `--config FILE` | Path to configuration file |
 | `--target-disk DISK` | Target disk device (e.g., `/dev/sda`; `/dev/` prefix optional) |
 | `--target-dir DIR` | Mount point for root partition (default `/mnt`) |
-| `--end-action ACTION` | `shutdown` (default), `reboot`, `script`, `func`, `none` |
+| `--end-action ACTION` | `shutdown` (default), `reboot`, `none` |
 | `--bootloader LOADER` | `grub` (default) or `none` |
 | `--dry-run` | Validate configuration and exit without touching the disk |
 | `--test-mode` | Print the full operational plan (sfdisk layout, mounts, tar command, chroot steps) without performing any operation |
@@ -182,9 +182,22 @@ All end actions run **after** teardown (unmount + LUKS close + sync):
 
 - `shutdown` — power off (default)
 - `reboot` — reboot
-- `script` — run `END_ACTION_SCRIPT` (path to an executable script, run outside the chroot)
-- `func` — call a bash function whose name matches `END_ACTION_FUNC`; the function must be defined in the parent shell and exported with `export -f`
 - `none` — leave the system running
+
+`END_ACTION` is power actions only. Post-install work that needs the installed
+system (e.g. copying a GRUB theme into `/boot/grub/themes/`) goes in the
+optional `POST_INSTALLATION_SCRIPT` variable (path to a bash script), which
+runs **before** teardown while the target is still mounted and LUKS mappers
+are open. Migration from the removed modes: `END_ACTION="script"` +
+`END_ACTION_SCRIPT=<path>` → `POST_INSTALLATION_SCRIPT=<path>`; `END_ACTION="func"`
+→ move the function body into a script file and set
+`POST_INSTALLATION_SCRIPT=<path>`. Old `script`/`func` values now fail with
+exit code `9` (unknown value). See `docs/end_actions.md`.
+The repo includes `post_install/index.sh` (post-install task index, which runs
+`post_install/install_grub_theme.sh`) and `assets/grub_theme/`; the example
+configs set `POST_INSTALLATION_SCRIPT="post_install/index.sh"` to install the
+`void` GRUB theme by default.
+Standalone (installed, booted system): `sudo ./post_install.sh` — see `docs/post_install.md`.
 
 ## Exit codes
 
@@ -195,7 +208,7 @@ All end actions run **after** teardown (unmount + LUKS close + sync):
 | `2` | Disk error (target disk not found / not a block device) |
 | `3` | Permission error (not root) |
 | `8` | User interruption (SIGINT/SIGTERM/SIGHUP, or a broken pipe) |
-| `9` | Unknown `END_ACTION` value (any non-zero exit of a `script`/`func` end-action propagates that code instead) |
+| `9` | Unknown `END_ACTION` value (a non-zero exit of the `POST_INSTALLATION_SCRIPT` script propagates that code instead) |
 
 ## Testing
 
@@ -215,6 +228,8 @@ lib/
   clone.sh            tar-based rootfs clone
   cleanup.sh          Post-clone package/file removal
   chroot_tasks.sh     Chroot configuration (20 steps)
+post_install/       Post-install task scripts (index.sh, run by stage 8)
+assets/grub_theme/  GRUB theme content (Catppuccin-based, installed as 'void')
 configs/              Example configuration files
 docs/                 Module documentation + GLOSSARY
 tests/                QEMU boot harness + installed-system verification

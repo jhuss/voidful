@@ -19,7 +19,9 @@ set -euo pipefail
 #   12. Configure network
 #   13. Enable runit services
 #   14. Copy LUKS keyfile
+#   14b. Write shared LUKS keyfile (single-prompt mode)
 #   15. Configure crypttab
+#   15b. Generate LUKS boot files (single-prompt mode)
 #   16. Rebuild initramfs
 #   17. Install GRUB + configure terminal
 #   18. Create swap file (if SWAP_TYPE="file")
@@ -34,7 +36,9 @@ set -euo pipefail
 #   CHROOT_NETWORK_IP, CHROOT_NETWORK_GATEWAY, CHROOT_BOOT_MODE,
 #   CHROOT_BOOTLOADER
 #   PARTITION_PREFIX, TARGET_DISK, PART_MOUNTS[], PART_FS[], PART_LUKS[],
-#   SWAP_UUID, LUKS_KEYFILE (optional — path to keyfile on live ISO)
+#   PART_SUBVOLS[], SWAP_UUID,
+#   LUKS_PASSPHRASE (optional — LUKS passphrase; shared keyfile for single-prompt boot),
+#   LUKS_KEYFILE (optional — path to keyfile on live ISO)
 #
 # See ADR-009 for the sourced-module variable passing pattern.
 
@@ -106,7 +110,7 @@ _copy_luks_keyfile() {
 # _luks_root_uuid()
 #
 # Get the UUID of the LUKS-encrypted root partition's raw device.
-# Used for the cryptdevice kernel parameter.
+# Used for the rd.luks.uuid / rd.luks.name kernel parameters.
 # Returns: UUID on stdout, empty string if no LUKS root
 # ---------------------------------------------------------------------------
 _luks_root_uuid() {
@@ -127,6 +131,237 @@ _luks_root_uuid() {
     done
 
     echo ""
+}
+
+# _luks_single_prompt()
+#
+# Predicate for single-prompt LUKS boot: the root partition is LUKS, at least
+# one more LUKS partition exists, and the credentials are passphrase-only
+# (LUKS_PASSPHRASE set, LUKS_KEYFILE unset). In this mode every LUKS
+# partition is opened with the SAME passphrase, so the initramfs prompts ONCE
+# (for the root device) and a udev-queued helper unlocks the remaining LUKS
+# devices with a shared keyfile written to /etc/cryptsetup-keys/ (see
+# _write_shared_luks_keyfile / _generate_luks_boot_files / docs/luks.md).
+# ---------------------------------------------------------------------------
+_luks_single_prompt() {
+    local num_partitions="${#PART_MOUNTS[@]}"
+    local count=0 has_root=0 i
+    for ((i = 0; i < num_partitions; i++)); do
+        [[ "${PART_LUKS[$i]}" == "yes" ]] || continue
+        count=$((count + 1))
+        [[ "${PART_MOUNTS[$i]}" == "/" ]] && has_root=1
+    done
+    [[ "${count}" -ge 2 && "${has_root}" -eq 1 ]] && \
+        [[ -n "${LUKS_PASSPHRASE:-}" && -z "${LUKS_KEYFILE:-}" ]]
+}
+
+# _write_shared_luks_keyfile()
+#
+# Single-prompt mode: write the LUKS passphrase as a shared keyfile
+# (/etc/cryptsetup-keys/luks-shared.key, 0400, no trailing newline) used by
+# the boot initramfs to unlock the non-root LUKS devices after the root
+# device is opened. No-op outside single-prompt mode.
+# Must be called BEFORE _setup_crypttab() and _rebuild_initramfs().
+# ---------------------------------------------------------------------------
+_write_shared_luks_keyfile() {
+    _luks_single_prompt || return 0
+    local keydir="${CHROOT_TARGET_DIR}/etc/cryptsetup-keys"
+    local keyfile="${keydir}/luks-shared.key"
+
+    mkdir -p "${keydir}"
+    chmod 0700 "${keydir}"
+    printf '%s' "${LUKS_PASSPHRASE}" > "${keyfile}"
+    chmod 0400 "${keyfile}"
+    log_info "Wrote shared LUKS keyfile: /etc/cryptsetup-keys/luks-shared.key (0400)"
+}
+
+# _generate_luks_boot_files()
+#
+# Generate the boot-time LUKS files in a hidden staging dir
+# (${CHROOT_TARGET_DIR}/.voidful-dracut/), included into the initramfs via
+# dracut -i (see _rebuild_initramfs).
+#
+# Two udev rules are staged in ALL LUKS modes:
+#
+#   69-voidful-blkid.rules      the ISO's eudev only runs its blkid builtin
+#                               for cciss/nbd kernel names, so real
+#                               partitions (sd*/nvme*/vd*/hd*/mmcblk*) are
+#                               never probed: ID_FS_TYPE stays unset and the
+#                               70-luks-<name>.rules that 30-parse-crypt.sh
+#                               generates at boot (it requires
+#                               ENV{ID_FS_TYPE}=="crypto_LUKS" + a UUID
+#                               match) never fires - no cryptroot-ask, no
+#                               passphrase prompt. This rule extends the
+#                               same IMPORT{builtin}="blkid" pattern to real
+#                               disk names (sorts before 70-*.rules).
+#   71-voidful-dm-uuid.rules    eudev (unlike systemd-udevd) does not
+#                               reliably create the /dev/disk/by-id/dm-uuid-*
+#                               symlinks: the LVM2 13-dm-disk.rules in the
+#                               ISO's initramfs sorts BEFORE
+#                               59-persistent-storage-dm.rules, so at the
+#                               change event the DM_UUID import (59,
+#                               dmsetup) happens after 13 already ran, and
+#                               at the add event 59 skips entirely. But the
+#                               finished check that 30-parse-crypt.sh appends
+#                               at initramfs build time requires one per
+#                               unlocked LUKS device ([ -e
+#                               /dev/disk/by-id/dm-uuid-CRYPT-LUKS?-*<32hex>*-* ]).
+#                               This rule runs AFTER 59, so on the change
+#                               event (the one that carries DM_UUID) it
+#                               creates the symlink. dm-uuid format
+#                               (cryptsetup dm_prepare_uuid):
+#                               CRYPT-LUKS1/2-<32hex>-<mappername>. Without
+#                               the symlink, dracut retries for ~10-12
+#                               minutes (rd.retry 180, doubled) and then
+#                               drops to emergency_shell "Could not boot."
+#
+# Single-prompt mode additionally stages:
+#
+#   66-voidful-crypt.rules      udev rule: on any dm-N add, queue the unlock
+#                               script (fires when the root LUKS mapper opens)
+#   voidful-crypt-unlock.sh     temp-mounts the open root device (ro), reads
+#                               /etc/cryptsetup-keys/luks-shared.key, opens
+#                               every non-root LUKS device with it
+#   voidful-crypt-finished.sh   finished/ hook: the boot loop waits until ALL
+#                               LUKS mappers exist. Required because
+#                               non-root devices get no rd.luks.uuid (no
+#                               auto finished check) and hostonly_cmdline=no
+#                               suppresses the devexists checks - without this
+#                               script the loop would break before the unlock
+#                               job runs and the boot would fail.
+# ---------------------------------------------------------------------------
+_generate_luks_boot_files() {
+    local staging="${CHROOT_TARGET_DIR}/.voidful-dracut"
+    mkdir -p "${staging}"
+
+    # 69: probe real disk partitions with blkid (sorts before the
+    # boot-generated 70-luks-<name>.rules, so ID_FS_TYPE/ID_FS_UUID are set
+    # when that rule runs)
+    cat > "${staging}/69-voidful-blkid.rules" <<'EOF'
+# Voidful: probe real disk partitions with blkid so ID_FS_TYPE/ID_FS_UUID
+# are set. The ISO's eudev 59-persistent-storage.rules only probes cciss/nbd,
+# so without this the 70-luks-<name>.rules generated at boot by
+# 30-parse-crypt.sh (requires ID_FS_TYPE==crypto_LUKS + a UUID match) never
+# fires: no cryptroot-ask, no passphrase prompt.
+SUBSYSTEM!="block", GOTO="voidful_blkid_end"
+ACTION!="add|change", GOTO="voidful_blkid_end"
+KERNEL=="sd*|hd*|vd*|xvd*|nvme*n*|mmcblk*p*|cciss*|nbd*", IMPORT{builtin}="blkid"
+LABEL="voidful_blkid_end"
+EOF
+
+    # 71: create the /dev/disk/by-id/dm-uuid-* symlinks the finished check
+    # appended at initramfs build time requires (see header). No-op on add
+    # events (DM_UUID empty then); 59 imports DM_UUID on change events
+    # before this rule runs.
+    cat > "${staging}/71-voidful-dm-uuid.rules" <<'EOF'
+# Voidful: create /dev/disk/by-id/dm-uuid-$env{DM_UUID} symlinks for LUKS
+# devices. eudev does not reliably create them (the LVM2 13-dm-disk.rules
+# runs before 59-persistent-storage-dm.rules imports DM_UUID, so it sees an
+# empty ENV), but the finished check that 30-parse-crypt.sh appends at
+# initramfs build time requires one per unlocked LUKS device. DM_UUID is
+# imported by 59-persistent-storage-dm.rules (earlier in lexicographic
+# order) on change events; on add events it is empty, so this rule is a
+# no-op then. dm-uuid format (cryptsetup dm_prepare_uuid):
+# CRYPT-LUKS1/2-<32hex>-<mappername>.
+SUBSYSTEM!="block", GOTO="voidful_dm_end"
+ACTION!="add|change", GOTO="voidful_dm_end"
+KERNEL!="dm-[0-9]*", GOTO="voidful_dm_end"
+ENV{DM_UUID}=="CRYPT-?*", SYMLINK+="disk/by-id/dm-uuid-$env{DM_UUID}"
+LABEL="voidful_dm_end"
+EOF
+
+    if ! _luks_single_prompt; then
+        log_info "Generated LUKS boot files: udev rules (.voidful-dracut/)"
+        return 0
+    fi
+
+    # Collect non-root LUKS devices (uuid + name) for the unlock script
+    local num_partitions="${#PART_MOUNTS[@]}"
+    local disk_base="${TARGET_DISK%/}"
+    local part_prefix="${PARTITION_PREFIX:-}"
+    local pairs="" names=""
+    local i mount_point luks_name luks_uuid
+
+    for ((i = 0; i < num_partitions; i++)); do
+        [[ "${PART_LUKS[$i]}" == "yes" ]] || continue
+        mount_point="${PART_MOUNTS[$i]}"
+        [[ "${mount_point}" == "/" ]] && continue
+        luks_name="luks-$(_luks_name_from_mount "${mount_point}")"
+        luks_uuid=$(blkid -s UUID -o value "${disk_base}${part_prefix}$((i + 1))" 2>/dev/null || echo "")
+        if [[ -n "${luks_uuid}" ]]; then
+            pairs+="\"${luks_uuid} ${luks_name}\" "
+            names+="${luks_name}"$'\n'
+        else
+            log_warn "Could not find LUKS UUID for ${mount_point}; it will NOT be unlocked at boot"
+        fi
+    done
+
+    # Root fs type + subvolume for the temporary (ro) mount of the root device
+    local root_idx=""
+    for ((i = 0; i < num_partitions; i++)); do
+        if [[ "${PART_MOUNTS[$i]}" == "/" ]]; then
+            root_idx="${i}"
+            break
+        fi
+    done
+    local root_fs="${PART_FS[${root_idx}]}"
+    local root_fs_opts=""
+    [[ "${root_fs}" == "btrfs" && -n "${PART_SUBVOLS[${root_idx}]:-}" ]] && \
+        root_fs_opts="-o subvol=${PART_SUBVOLS[${root_idx}]}"
+
+    # Finished hook: one mapper check per LUKS partition (root + non-root)
+    local finished="${staging}/voidful-crypt-finished.sh"
+    {
+        printf '%s\n' '# Voidful: wait for all LUKS mappers before the boot loop completes.'
+        printf '%s\n' '# Sourced (in a subshell) by check_finished(); non-zero keeps it running.'
+        printf '%s\n' '[ -e /dev/mapper/luks-root ] || exit 1'
+        while IFS= read -r name; do
+            [[ -n "${name}" ]] && printf '%s\n' "[ -e /dev/mapper/${name} ] || exit 1"
+        done <<< "${names}"
+    } > "${finished}"
+
+    # Unlock script: body wrapped in a subshell - job files are sourced into
+    # the boot-loop shell by init.sh, so `exit` must not run at top level.
+    # (Unquoted heredoc: ${root_fs}/${root_fs_opts}/${pairs} expand at
+    # generation time, \$... stays literal for the boot-time shell.)
+    local unlock="${staging}/voidful-crypt-unlock.sh"
+    cat > "${unlock}" <<EOF
+# Voidful: unlock the non-root LUKS devices with the shared keyfile.
+# Queued by 66-voidful-crypt.rules when the root LUKS mapper appears.
+(
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    [ -b /dev/mapper/luks-root ] || exit 0
+    mkdir -p /mnt/voidful
+    modprobe ${root_fs} 2>/dev/null || true
+    mount -r -t ${root_fs} ${root_fs_opts} /dev/mapper/luks-root /mnt/voidful 2>/dev/null || { rmdir /mnt/voidful 2>/dev/null; exit 0; }
+    for pair in ${pairs}; do
+        uuid=\${pair%% *}
+        name=\${pair#* }
+        [ -e "/dev/disk/by-uuid/\${uuid}" ] || continue
+        [ -b "/dev/mapper/\${name}" ] && continue
+        cryptsetup luksOpen "/dev/disk/by-uuid/\${uuid}" "\${name}" --key-file /mnt/voidful/etc/cryptsetup-keys/luks-shared.key
+    done
+    umount /mnt/voidful 2>/dev/null
+    rmdir /mnt/voidful 2>/dev/null || true
+    udevadm settle 2>/dev/null || true
+)
+EOF
+    chmod 0700 "${unlock}"
+
+    # Udev rule: queue the unlock script on any dm device add (the first dm
+    # device in single-prompt mode is the root LUKS mapper; the script
+    # guards against earlier firing and re-firing is a no-op)
+    local rule="${staging}/66-voidful-crypt.rules"
+    cat > "${rule}" <<'EOF'
+# Voidful: queue the LUKS unlock script when a dm device appears.
+SUBSYSTEM!="block", GOTO="voidful_end"
+ACTION!="add", GOTO="voidful_end"
+KERNEL!="dm-[0-9]*", GOTO="voidful_end"
+RUN+="/sbin/initqueue --unique --onetime --name voidful-crypt-unlock /usr/lib/dracut/voidful-crypt-unlock.sh"
+LABEL="voidful_end"
+EOF
+
+    log_info "Generated LUKS boot files: udev rule, unlock script, finished hook (.voidful-dracut/)"
 }
 
 # _agetty_escape()
@@ -238,15 +473,23 @@ configure_chroot() {
     # Step 14: Copy LUKS keyfile to target (must be before crypttab and initramfs)
     _copy_luks_keyfile
 
+    # Step 14b: Write shared LUKS keyfile (single-prompt mode only; must be
+    # before crypttab and initramfs)
+    _write_shared_luks_keyfile
+
     # Step 15: Configure crypttab for LUKS
     _setup_crypttab
+
+    # Step 15b: Generate LUKS boot files (single-prompt mode only; consumed by
+    # _rebuild_initramfs via dracut -i)
+    _generate_luks_boot_files
 
     # Step 16: Rebuild initramfs
     _rebuild_initramfs
 
     # Step 17: Configure GRUB terminal
     # NOTE: _install_grub MUST run BEFORE _configure_grub_terminal.
-    # grub-install probes the disk and fails if cryptdevice/cryptouuid
+    # grub-install probes the disk and fails if rd.luks/cryptdevice
     # parameters are present in /etc/default/grub (LUKS disks can't be probed).
     if [[ "${CHROOT_BOOTLOADER}" == "grub" ]]; then
         _install_grub
@@ -357,16 +600,29 @@ _set_hostname() {
 _set_locale() {
     log_info "Step 4: Setting locale to '${CHROOT_LOCALE}'"
 
-    echo "KEYMAP=${CHROOT_KEYMAP}" > "${CHROOT_TARGET_DIR}/etc/vconsole.conf"
     echo "LANG=${CHROOT_LOCALE}" > "${CHROOT_TARGET_DIR}/etc/locale.conf"
 }
 
 # _set_keymap()
+#
+# Persist the console keymap in the target's /etc/rc.conf. At boot, the
+# runit stage 1 script sources /etc/rc.conf and runs
+# core-services/03-console-setup.sh, which applies the value with
+# `loadkeys -q -u ${KEYMAP}`. /etc/vconsole.conf is a systemd
+# mechanism — nothing reads it on Void, so it is not written. A `loadkeys`
+# call inside the chroot is a no-op for the installed system (it would only
+# affect the live session's console), so persistence is rc.conf-only.
 # ---------------------------------------------------------------------------
 _set_keymap() {
     log_info "Step 5: Setting keymap to '${CHROOT_KEYMAP}'"
 
-    chroot "${CHROOT_TARGET_DIR}" loadkeys "${CHROOT_KEYMAP}" || true
+    local rc_conf="${CHROOT_TARGET_DIR}/etc/rc.conf"
+    if [[ -f "${rc_conf}" ]] && grep -qE '^[#]*KEYMAP[[:space:]]*=' "${rc_conf}"; then
+        sed -E -i "s|^[#]*KEYMAP[[:space:]]*=.*|KEYMAP=\"${CHROOT_KEYMAP}\"|" "${rc_conf}"
+    else
+        printf '\n# Keymap to load, see loadkeys(8).\nKEYMAP="%s"\n' "${CHROOT_KEYMAP}" >> "${rc_conf}"
+    fi
+    log_info "Keymap persisted in /etc/rc.conf (applied at boot by core-services/03-console-setup.sh)"
 }
 
 # _set_timezone()
@@ -488,31 +744,40 @@ _configure_sudo() {
 # _enable_services()
 # ---------------------------------------------------------------------------
 _enable_services() {
+    # The live image ships /var/service as a real (unwatched) directory; the
+    # stock runit package keeps it as a symlink to /run/runit/runsvdir/current,
+    # so enabled services actually live in the watched `default` runsvdir.
+    # Restore the stock layout, then enable user services in `default`.
+    log_info "Step 13: Configuring runit service layout"
+
+    chroot "${CHROOT_TARGET_DIR}" bash -c '
+        # Replace the live image real /var/service (empty on the ISO) with
+        # the stock runit symlink; keep a stock symlink as-is.
+        if [ -d /var/service ] && [ ! -L /var/service ]; then
+            rm -rf /var/service
+        fi
+        rm -f /var/service
+        ln -s ../run/runit/runsvdir/current /var/service
+        mkdir -p /etc/runit/runsvdir/default
+    '
+
     if [[ -n "${CHROOT_ENABLED_SERVICES}" ]]; then
-        log_info "Step 10: Enabling services: ${CHROOT_ENABLED_SERVICES}"
-
-        # Ensure the runit running-services directory exists in the chroot
-        # before creating service symlinks. In the cloned rootfs it may be
-        # absent or a dangling symlink, which makes `ln -s ... /var/service/<svc>`
-        # fail with "No such file or directory".
-        chroot "${CHROOT_TARGET_DIR}" bash -c '
-            if [ -L /var/service ] && [ ! -e /var/service ]; then
-                rm -f /var/service
-            fi
-            mkdir -p /var/service
-        '
-
+        log_info "Step 13: Enabling services: ${CHROOT_ENABLED_SERVICES}"
         local IFS=','
         for service in ${CHROOT_ENABLED_SERVICES}; do
-            service=$(echo "${service}" | xargs)  # trim whitespace
-            if chroot "${CHROOT_TARGET_DIR}" ln -s "/etc/sv/${service}" "/var/service/${service}"; then
-                log_info "Enabled service: ${service}"
+            service=$(echo "${service}" | xargs)
+            if chroot "${CHROOT_TARGET_DIR}" test -e "/etc/sv/${service}"; then
+                if chroot "${CHROOT_TARGET_DIR}" ln -sfn "/etc/sv/${service}" "/etc/runit/runsvdir/default/${service}"; then
+                    log_info "Enabled service: ${service}"
+                else
+                    log_warn "Failed to enable service: ${service}"
+                fi
             else
-                log_warn "Failed to enable service: ${service}"
+                log_warn "Service not found in /etc/sv: ${service}"
             fi
         done
     else
-        log_info "Step 10: No services to enable"
+        log_info "Step 13: No user services to enable (stock default set preserved)"
     fi
 }
 
@@ -575,7 +840,14 @@ _setup_crypttab() {
     local part_prefix="${PARTITION_PREFIX:-}"
 
     # Determine keyfile path for crypttab (if configured)
-    if [[ -n "${LUKS_KEYFILE:-}" ]]; then
+    if _luks_single_prompt; then
+        # Single-prompt mode: the shared keyfile (written by
+        # _write_shared_luks_keyfile) also covers runtime unlocking of every
+        # LUKS partition. At boot the initramfs never sees this path (the
+        # target root is not mounted there), so boot still prompts once.
+        keyfile_entry="/etc/cryptsetup-keys/luks-shared.key"
+        log_info "LUKS mode: single-prompt (shared keyfile /etc/cryptsetup-keys/luks-shared.key)"
+    elif [[ -n "${LUKS_KEYFILE:-}" ]]; then
         local keyfile_basename
         keyfile_basename=$(basename "${LUKS_KEYFILE}")
         keyfile_entry="/etc/cryptsetup-keys/${keyfile_basename}"
@@ -670,13 +942,19 @@ _set_btrfs_default_subvol() {
 
 # _build_luks_cmdline()
 # ---------------------------------------------------------------------------
-# Build the LUKS kernel command line, shared by the initramfs (--kernel-cmdline)
-# and GRUB (GRUB_CMDLINE_LINUX). Echoes the cmdline string; returns 1 if no LUKS
-# UUIDs were found.
+# Build the LUKS kernel command line, written to GRUB (GRUB_CMDLINE_LINUX).
+# Echoes the cmdline string; returns 1 if no LUKS UUIDs were found.
 #
-#   - cryptdevice=UUID=<uuid>:luks-<name> for EVERY LUKS partition. dracut's
-#     parse-crypt hook creates one udev rule per cryptdevice/rd.luks.uuid value,
-#     so a LUKS partition without a cryptdevice param is never decrypted at boot.
+#   - rd.luks.uuid=<uuid> + rd.luks.name=<uuid>=luks-<name> per LUKS
+#     partition. dracut's 90crypt parse-crypt hook creates one udev rule and
+#     one boot-loop finished check per rd.luks.uuid value (prompting for the
+#     passphrase of each device); rd.luks.name maps the LUKS UUID to the
+#     stable mapper name used in /etc/crypttab and /etc/fstab.
+#     (cryptdevice= is NOT used: dracut 060 does not consume it at all.)
+#   - Single-prompt mode (see _luks_single_prompt): only the ROOT device gets
+#     rd.luks.uuid; the non-root devices are unlocked by the
+#     voidful-crypt-unlock script (see _generate_luks_boot_files) with the
+#     shared keyfile, so the initramfs prompts exactly once.
 #   - root=/dev/mapper/luks-root: required for a LUKS root partition (BIOS boot
 #     fails with "root device not found" without it).
 #   - rootflags=subvol=<subvol>: for a btrfs root with a subvolume (the kernel
@@ -686,15 +964,24 @@ _build_luks_cmdline() {
     local num_partitions="${#PART_MOUNTS[@]}"
     local disk_base="${TARGET_DISK%/}"
     local part_prefix="${PARTITION_PREFIX:-}"
+    local single_prompt=0
     local luks_name luks_uuid i
     local luks_cmdline=""
 
+    _luks_single_prompt && single_prompt=1
+
     for ((i = 0; i < num_partitions; i++)); do
         [[ "${PART_LUKS[$i]}" == "yes" ]] || continue
+        # Single-prompt mode: only the root device is unlocked by the
+        # initramfs prompt; the non-root devices are unlocked by the
+        # udev-queued voidful-crypt-unlock script.
+        if [[ "${single_prompt}" -eq 1 && "${PART_MOUNTS[$i]}" != "/" ]]; then
+            continue
+        fi
         luks_name=$(_luks_name_from_mount "${PART_MOUNTS[$i]}")
         luks_uuid=$(blkid -s UUID -o value "${disk_base}${part_prefix}$((i + 1))" 2>/dev/null || echo "")
         if [[ -n "${luks_uuid}" ]]; then
-            luks_cmdline+="cryptdevice=UUID=${luks_uuid}:luks-${luks_name} "
+            luks_cmdline+="rd.luks.uuid=${luks_uuid} rd.luks.name=${luks_uuid}=luks-${luks_name} "
         else
             log_warn "Could not find LUKS UUID for ${PART_MOUNTS[$i]}"
         fi
@@ -719,8 +1006,17 @@ _build_luks_cmdline() {
     fi
 
     if [[ -z "${luks_cmdline}" ]]; then
-        log_warn "LUKS partitions detected but no LUKS UUIDs could be found for cryptdevice parameters"
+        log_warn "LUKS partitions detected but no LUKS UUIDs could be found for rd.luks parameters"
         return 1
+    fi
+    # Serial console (e2e test VMs only): VOIDFUL_SERIAL_CONSOLE=1 (set by
+    # tests/qemu_boot_test.sh) bakes console=ttyS0 into the cmdline so the
+    # harness's console feeder can detect and answer the LUKS prompt on the
+    # serial pty. Unset in real installs: without it the kernel's active
+    # console stays the default (vga/EFI video), so the prompt reaches the
+    # physical screen. When set, it is written to GRUB (GRUB_CMDLINE_LINUX).
+    if [[ "${VOIDFUL_SERIAL_CONSOLE:-0}" == "1" ]]; then
+        luks_cmdline="${luks_cmdline% } console=ttyS0"
     fi
     printf '%s' "${luks_cmdline}"
     return 0
@@ -728,11 +1024,24 @@ _build_luks_cmdline() {
 
 # _rebuild_initramfs()
 # ---------------------------------------------------------------------------
-# Rebuilds the initramfs. For LUKS systems, the cryptdevice/root/rootflags
-# params are baked in via --kernel-cmdline (computed BEFORE dracut): without it,
-# dracut's crypt hook only generates udev rules for rd.luks.uuid/PARTUUID/SERIAL,
-# so the initramfs would be missing the decrypt params at boot. The same cmdline
-# is then written to GRUB (GRUB_CMDLINE_LINUX).
+# Rebuilds the initramfs. For LUKS systems the rd.luks.*/root/rootflags
+# params exist EXACTLY ONCE at boot: in GRUB (GRUB_CMDLINE_LINUX, written
+# below), which the kernel passes on /proc/cmdline. dracut's boot-time
+# parse-crypt hook reads them from there: getcmdline assembles the kernel
+# command line by concatenating the initramfs's /etc/cmdline.d/*,
+# /etc/cmdline, and /proc/cmdline. The initramfs is therefore built WITHOUT
+# passing the cmdline to dracut: baking the same string into /etc/cmdline.d/
+# as well would duplicate every parameter (parse-crypt iterates rd.luks.uuid
+# twice and the mapper name accumulates twice, and cryptroot-ask rejects the
+# doubled name with an "Illegal number" dash error). With hostonly_cmdline=no
+# dracut also generates no automatic cmdline rules (its crypttab-derived
+# entries, which would collide with the explicit rd.luks.name= mapping).
+#
+# The LUKS boot files generated by _generate_luks_boot_files in the hidden
+# staging dir /.voidful-dracut/ are included via dracut -i: the two udev
+# rules (69-voidful-blkid, 71-voidful-dm-uuid) in ALL LUKS modes, plus the
+# unlock script + finished hook in single-prompt mode (see
+# _luks_single_prompt). The staging dir is removed afterwards.
 # ---------------------------------------------------------------------------
 _rebuild_initramfs() {
     log_info "Step 12: Rebuilding initramfs"
@@ -742,21 +1051,53 @@ _rebuild_initramfs() {
         if luks_cmdline=$(_build_luks_cmdline); then
             log_info "LUKS kernel cmdline: ${luks_cmdline}"
         else
-            log_warn "Could not build the full LUKS cmdline; the initramfs may be missing decrypt params"
+            log_warn "Could not build the full LUKS cmdline; GRUB will be missing the decrypt params"
             luks_cmdline=""
         fi
 
-        # LUKS: include the crypt module (Void dracut), hostonly mode, the ahci
-        # driver for disk detection, and the cryptdevice/root/rootflags cmdline.
+        # LUKS: include the crypt module (Void dracut), hostonly mode, and
+        # the ahci driver for disk detection. The rd.luks.*/root/rootflags
+        # params are NOT passed to dracut: they are written to GRUB
+        # (GRUB_CMDLINE_LINUX) only, so the kernel sees them exactly once
+        # (see header).
+        # hostonly_cmdline=no: suppress dracut's automatic cmdline rules (built
+        # from /etc/crypttab with raw luks-<UUID> names that would collide with
+        # the explicit rd.luks.name= mapping) and the devexists finished checks;
+        # the boot loop is instead gated by the per-uuid finished check that
+        # parse-crypt generates for every rd.luks.uuid value (plus the
+        # voidful-crypt-finished hook in single-prompt mode, which covers the
+        # non-root devices that get no rd.luks.uuid).
+        # The staged voidfiles in /.voidful-dracut/ are included into the
+        # initramfs (dracut -i, per file: the two udev rules in all LUKS
+        # modes, plus the single-prompt unlock script + finished hook; see
+        # _generate_luks_boot_files).
         if ! chroot "${CHROOT_TARGET_DIR}" bash -c '
             mkdir -p /etc/dracut.conf.d
             echo "hostonly=yes" > /etc/dracut.conf.d/hostonly.conf
-            dracut --force --add crypt --add-drivers ahci --kernel-cmdline "$1"
-        ' _ "${luks_cmdline}"; then
+            echo "hostonly_cmdline=no" >> /etc/dracut.conf.d/hostonly.conf
+            dracut_args=()
+            # The two voidful udev rules are staged in all LUKS modes; the
+            # unlock script + finished hook exist only in single-prompt mode.
+            # Include each file that is present.
+            for f in 69-voidful-blkid.rules 71-voidful-dm-uuid.rules \
+                     66-voidful-crypt.rules voidful-crypt-unlock.sh \
+                     voidful-crypt-finished.sh; do
+                [ -e "/.voidful-dracut/${f}" ] || continue
+                case "${f}" in
+                    *.rules) dracut_args+=( -i "/.voidful-dracut/${f}" "/etc/udev/rules.d/${f}" ) ;;
+                    voidful-crypt-unlock.sh) dracut_args+=( -i "/.voidful-dracut/${f}" "/usr/lib/dracut/${f}" ) ;;
+                    voidful-crypt-finished.sh) dracut_args+=( -i "/.voidful-dracut/${f}" "/lib/dracut/hooks/initqueue/finished/90-voidful-crypt.sh" ) ;;
+                esac
+            done
+            dracut --force --add crypt --add-drivers ahci "${dracut_args[@]}"
+        '; then
             log_error "Failed to rebuild initramfs with LUKS support"
             log_error "Check chroot for dracut errors"
+            rm -rf "${CHROOT_TARGET_DIR}/.voidful-dracut" 2>/dev/null || true
             return 1
         fi
+        # Remove the staging dir (the files are now inside the initramfs).
+        rm -rf "${CHROOT_TARGET_DIR}/.voidful-dracut" 2>/dev/null || true
     else
         if ! chroot "${CHROOT_TARGET_DIR}" bash -c 'dracut --no-hostonly --force'; then
             log_error "Failed to rebuild initramfs"
@@ -769,7 +1110,7 @@ _rebuild_initramfs() {
     log_info "Step 14: Configuring GRUB"
     local grub_cfg="${CHROOT_TARGET_DIR}/etc/default/grub"
 
-    # For LUKS systems, write cryptdevice + root=/dev/mapper/<name> to
+    # For LUKS systems, write rd.luks.* + root=/dev/mapper/<name> to
     # GRUB_CMDLINE_LINUX (GRUB appends it to every linux/initrd line, BIOS and
     # EFI alike).
     if _has_luks_partitions && [[ -n "${luks_cmdline}" ]]; then
@@ -779,8 +1120,9 @@ _rebuild_initramfs() {
         if grep -q "^GRUB_CMDLINE_LINUX=" "${grub_cfg}" 2>/dev/null; then
             local existing_cmdline
             existing_cmdline=$(grep "^GRUB_CMDLINE_LINUX=" "${grub_cfg}" | sed 's|^GRUB_CMDLINE_LINUX="||;s|"$||')
-            # Append the LUKS params if cryptdevice is not already present.
-            if ! echo "${existing_cmdline}" | grep -q "cryptdevice"; then
+            # Append the LUKS params if rd.luks is not already present
+            # (also matches a stale cryptdevice= install from an older version).
+            if ! echo "${existing_cmdline}" | grep -Eq "rd\.luks|cryptdevice"; then
                 existing_cmdline="${existing_cmdline} ${luks_cmdline}"
             fi
             sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"${existing_cmdline}\"|" "${grub_cfg}"
@@ -817,6 +1159,69 @@ _install_grub() {
             return 1
         fi
         log_info "GRUB installed for UEFI (${efi_target})"
+
+        # GRUB 2.12's grub-install installs only the vendor directory
+        # (EFI/void_grub/) and does NOT create the firmware fallback path
+        # /EFI/BOOT/BOOTxx.EFI. Many real firmwares discover a disk solely
+        # through NVRAM entries; if the NVRAM entry is missing or fails
+        # signature verification (unsigned GRUB under Secure Boot) and no
+        # fallback file exists either, the firmware reports "no bootable
+        # OS". Guarantee the fallback file so the disk is discoverable via
+        # the standard /EFI/BOOT path.
+        local efi_vendor_file efi_fallback_file
+        case "${efi_target}" in
+            x86_64-efi) efi_vendor_file="grubx64.efi"; efi_fallback_file="BOOTX64.EFI" ;;
+            *)         efi_vendor_file="grubi386.efi"; efi_fallback_file="BOOTIA32.EFI" ;;
+        esac
+        local efi_fallback_dir="${CHROOT_TARGET_DIR}/boot/efi/EFI/BOOT"
+        if [ ! -f "${efi_fallback_dir}/${efi_fallback_file}" ]; then
+            if mkdir -p "${efi_fallback_dir}" && \
+               cp "${CHROOT_TARGET_DIR}/boot/efi/EFI/void_grub/${efi_vendor_file}" \
+                  "${efi_fallback_dir}/${efi_fallback_file}"; then
+                log_info "EFI fallback installed: /EFI/BOOT/${efi_fallback_file}"
+            else
+                log_warn "Could not create EFI fallback /EFI/BOOT/${efi_fallback_file}"
+            fi
+        fi
+
+        # grub-install creates the NVRAM boot entry only when it can reach
+        # efivarfs. The chroot-prep efivarfs mount tolerates failure
+        # (|| true), in which case the entry is silently absent — on
+        # firmware that does not check the /EFI/BOOT fallback the disk is
+        # unbootable. Verify explicitly and warn.
+        local nvram_output
+        if nvram_output=$(chroot "${CHROOT_TARGET_DIR}" efibootmgr 2>/dev/null) \
+           && grep -q "void_grub" <<< "${nvram_output}"; then
+            log_info "NVRAM boot entry verified (void_grub)"
+        else
+            log_warn "NVRAM boot entry NOT found after grub-install — the efivarfs mount may have failed"
+            log_warn "If the firmware does not check the /EFI/BOOT fallback path, the system will not boot. Add a boot entry manually (efibootmgr from a UEFI shell or ISO)."
+        fi
+
+        # Detect Secure Boot from the efivarfs mount. voidful installs
+        # unsigned GRUB; under Secure Boot the firmware rejects the NVRAM
+        # entry (signature verification fails) and, with no other boot
+        # file, reports "no bootable OS". There is no offline remedy (signing
+        # GRUB or shipping shim requires network or a key) — warn clearly so
+        # the user can disable Secure Boot in the firmware settings.
+        local sb_var="" sb_state="" _sb_f
+        for _sb_f in "${CHROOT_TARGET_DIR}/sys/firmware/efi/efivars/"SecureBoot-*; do
+            if [ -e "${_sb_f}" ]; then
+                sb_var="${_sb_f}"
+                break
+            fi
+        done
+        if [ -n "${sb_var}" ]; then
+            # efivarfs layout: [4-byte attributes][data]; the first data
+            # byte is 0x01 when Secure Boot is enabled.
+            sb_state=$(dd if="${sb_var}" bs=1 skip=4 count=1 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || true)
+            if [ "${sb_state}" = "01" ]; then
+                log_warn "Secure Boot is ENABLED"
+                log_warn "voidful installs UNSIGNED GRUB — the firmware will refuse to load it and will report no bootable OS. Disable Secure Boot in the firmware settings before the first boot."
+            elif [ "${sb_state}" = "00" ]; then
+                log_info "Secure Boot state: disabled (unsigned GRUB will load)"
+            fi
+        fi
     else
         # BIOS: install GRUB to the MBR of the target disk via GRUB's biosdisk
         # module. On real hardware (SATA/NVMe) biosdisk resolves the block
@@ -864,7 +1269,7 @@ _install_grub() {
     mkdir -p "${CHROOT_TARGET_DIR}/boot/grub"
 
     # Generate GRUB config. On encrypted systems grub-probe warns that the
-    # cryptdevice mapper is not active yet; this is expected and tolerated, but
+    # LUKS mapper is not active yet; this is expected and tolerated, but
     # we still gate on the output file actually being written (non-empty).
     if ! chroot "${CHROOT_TARGET_DIR}" grub-mkconfig -o /boot/grub/grub.cfg; then
         log_error "grub-mkconfig failed"

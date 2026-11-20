@@ -126,10 +126,10 @@ main() {
         ((TOTAL++)) || true
     fi
 
-    if [[ -f /etc/vconsole.conf ]]; then
-        _check_contains "vconsole.conf exists" "KEYMAP=" cat /etc/vconsole.conf
+    if [[ -f /etc/rc.conf ]] && grep -qE '^KEYMAP[[:space:]]*=' /etc/rc.conf; then
+        _check_contains "rc.conf sets KEYMAP" "KEYMAP=" grep -E '^KEYMAP[[:space:]]*=' /etc/rc.conf
     else
-        echo "  [FAIL] /etc/vconsole.conf does not exist"
+        echo "  [FAIL] /etc/rc.conf does not set KEYMAP"
         ((FAILED++)) || true
         ((TOTAL++)) || true
     fi
@@ -400,7 +400,11 @@ main() {
         if [[ "${root_fs}" == "btrfs" ]]; then
             echo "  [INFO] Root filesystem is btrfs — checking subvolumes..."
             local subvols
-            subvols=$(btrfs subvolume list / 2>/dev/null | awk '{print $5}' | sort)
+            # -a: list ALL subvolumes in the filesystem (btrfs >= 6.x defaults
+            # to only the subvolume at the given path). The path is the last
+            # field in both the classic (ID Gen UUID Path) and modern
+            # (ID n gen n top level n path <name>) output formats.
+            subvols=$(btrfs subvolume list -a / 2>/dev/null | awk '{print $NF}' | sort)
             if [[ -n "${subvols}" ]]; then
                 echo "  [PASS] Btrfs subvolumes detected:"
                 while IFS= read -r sv; do
@@ -413,8 +417,10 @@ main() {
             fi
             ((TOTAL++)) || true
 
-            # Check that @ subvolume is mounted as root
-            if findmnt -n -o SUBVOL / 2>/dev/null | grep -q "@"; then
+            # Check that a subvolume (e.g. @) is mounted as root. btrfs
+            # exposes it in the mount options (subvol=/@); findmnt has no
+            # generic SUBVOL column.
+            if findmnt -n -o OPTIONS / 2>/dev/null | grep -q 'subvol='; then
                 echo "  [PASS] Root mounted on @ subvolume"
                 ((PASSED++)) || true
             else
@@ -481,6 +487,18 @@ main() {
             ((FAILED++)) || true
         fi
         ((TOTAL++)) || true
+
+        # Check EFI fallback file (voidful guarantees /EFI/BOOT/BOOTxx.EFI —
+        # grub-install 2.12 does not create it, and firmware that lacks a
+        # usable NVRAM entry falls back to this path).
+        if ls /boot/efi/EFI/BOOT/BOOT*.EFI >/dev/null 2>&1; then
+            echo "  [PASS] UEFI fallback boot file exists: /boot/efi/EFI/BOOT/"
+            ((PASSED++)) || true
+        else
+            echo "  [FAIL] UEFI fallback boot file missing: /boot/efi/EFI/BOOT/BOOT*.EFI"
+            ((FAILED++)) || true
+        fi
+        ((TOTAL++)) || true
     fi
 
     # Check initramfs
@@ -494,6 +512,175 @@ main() {
         ((WARNINGS++)) || true
     fi
     ((TOTAL++)) || true
+
+    echo ""
+
+    # -----------------------------------------------------------------------
+    # Section 8b: LUKS (only when the system has LUKS partitions)
+    # -----------------------------------------------------------------------
+    local luks_entries=0
+    if [[ -f /etc/crypttab ]]; then
+        luks_entries=$(grep -c " luks[[:space:]]*$" /etc/crypttab 2>/dev/null) || luks_entries=0
+    fi
+    if [[ "${luks_entries}" -eq 0 ]]; then
+        echo "  [INFO] No LUKS partitions — skipping LUKS checks"
+        ((TOTAL++)) || true
+    else
+        echo "--- LUKS ---"
+
+        # crypttab: no noauto entries (all LUKS devices must be unlocked at boot)
+        if grep -qE "(^|[,[:space:]])noauto([,[:space:]]|$)" /etc/crypttab 2>/dev/null; then
+            echo "  [FAIL] crypttab contains noauto entries (boot-time unlock disabled)"
+            ((FAILED++)) || true
+        else
+            echo "  [PASS] crypttab has no noauto entries"
+            ((PASSED++)) || true
+        fi
+        ((TOTAL++)) || true
+
+        # crypttab: every referenced keyfile exists with 0400 permissions
+        local keyfile
+        while IFS= read -r keyfile; do
+            if [[ -f "${keyfile}" ]]; then
+                if [[ "$(stat -c %a "${keyfile}" 2>/dev/null)" == "400" ]]; then
+                    echo "  [PASS] LUKS keyfile exists with 0400: ${keyfile}"
+                    ((PASSED++)) || true
+                else
+                    echo "  [FAIL] LUKS keyfile permissions are $(stat -c %a "${keyfile}" 2>/dev/null), expected 400: ${keyfile}"
+                    ((FAILED++)) || true
+                fi
+            else
+                echo "  [FAIL] LUKS keyfile missing: ${keyfile}"
+                ((FAILED++)) || true
+            fi
+            ((TOTAL++)) || true
+        done < <(awk '$3 != "none" && $4 ~ /luks/ { print $3 }' /etc/crypttab 2>/dev/null | sort -u)
+
+        # GRUB kernel cmdline: rd.luks parameters present, no cryptdevice=/rd.luks.key
+        if [[ -f /etc/default/grub ]] && grep -q "^GRUB_CMDLINE_LINUX=" /etc/default/grub 2>/dev/null; then
+            local grub_cmdline
+            grub_cmdline=$(grep "^GRUB_CMDLINE_LINUX=" /etc/default/grub | head -n1 | sed 's/^GRUB_CMDLINE_LINUX=//')
+
+            _check_contains "GRUB_CMDLINE_LINUX has rd.luks.uuid" "rd.luks.uuid=" echo "${grub_cmdline}"
+            _check_contains "GRUB_CMDLINE_LINUX has rd.luks.name" "rd.luks.name=" echo "${grub_cmdline}"
+
+            if echo "${grub_cmdline}" | grep -q "cryptdevice="; then
+                echo "  [FAIL] GRUB_CMDLINE_LINUX still uses cryptdevice= (dracut no-op)"
+                ((FAILED++)) || true
+            else
+                echo "  [PASS] GRUB_CMDLINE_LINUX has no cryptdevice= parameters"
+                ((PASSED++)) || true
+            fi
+            ((TOTAL++)) || true
+
+            if echo "${grub_cmdline}" | grep -q "rd.luks.key="; then
+                echo "  [FAIL] GRUB_CMDLINE_LINUX uses rd.luks.key= (keyfile not in initramfs)"
+                ((FAILED++)) || true
+            else
+                echo "  [PASS] GRUB_CMDLINE_LINUX has no rd.luks.key= parameter"
+                ((PASSED++)) || true
+            fi
+            ((TOTAL++)) || true
+        else
+            echo "  [WARN] GRUB_CMDLINE_LINUX not found in /etc/default/grub"
+            ((WARNINGS++)) || true
+            ((TOTAL++)) || true
+        fi
+
+        # dracut: auto cmdline generation must be suppressed (hostonly_cmdline=no)
+        if [[ -f /etc/dracut.conf.d/hostonly.conf ]] && grep -q "^hostonly_cmdline=no" /etc/dracut.conf.d/hostonly.conf 2>/dev/null; then
+            echo "  [PASS] dracut hostonly_cmdline=no (auto cmdline suppressed)"
+            ((PASSED++)) || true
+        else
+            echo "  [WARN] dracut hostonly_cmdline=no not found (auto rd.luks entries may collide)"
+            ((WARNINGS++)) || true
+        fi
+        ((TOTAL++)) || true
+
+        # No stale auto-generated cmdline files from a previous dracut build
+        if [[ -d /etc/cmdline.d ]] && grep -rq "rd.luks" /etc/cmdline.d/ 2>/dev/null; then
+            echo "  [FAIL] /etc/cmdline.d contains auto-generated rd.luks entries"
+            ((FAILED++)) || true
+        else
+            echo "  [PASS] No auto-generated rd.luks cmdline files in /etc/cmdline.d"
+            ((PASSED++)) || true
+        fi
+        ((TOTAL++)) || true
+
+        # Staged boot files must be inside the initramfs. 69/71 are staged in
+        # every LUKS mode; 66, the unlock script, and the 90 finished hook are
+        # single-prompt only.
+        local img
+        img=$(find /boot -maxdepth 1 -name 'initramfs-*' -type f 2>/dev/null | head -n1)
+        local single_prompt=0
+        if [[ -f /etc/cryptsetup-keys/luks-shared.key ]]; then
+            echo "  [INFO] Single-prompt mode detected (shared keyfile) — checking initramfs"
+            single_prompt=1
+        else
+            echo "  [INFO] Per-device mode — checking always-staged initramfs files (69/71)"
+        fi
+        if [[ -z "${img}" ]]; then
+            echo "  [FAIL] No initramfs image to inspect"
+            ((FAILED++)) || true
+        else
+            # List the main cpio section's entries.
+            #
+            # The initramfs is two sections: [raw cpio microcode][gzip main
+            # cpio], so gzipping the whole image fails — find the gzip
+            # magic (1f 8b) offset and decompress from there instead.
+            #
+            # lsinitrd uses a long listing format with a leading
+            # "Arguments:" line; the entry path is field 9 of every file
+            # line (regular files and symlinks alike).
+            local initramfs_listing=""
+            if command -v lsinitramfs &>/dev/null; then
+                initramfs_listing=$(lsinitramfs "${img}" 2>/dev/null)
+            elif command -v lsinitrd &>/dev/null; then
+                initramfs_listing=$(lsinitrd "${img}" 2>/dev/null \
+                    | awk 'NF>=9 && $1 !~ /^Arguments/ {print $9}')
+            elif command -v cpio &>/dev/null; then
+                local off
+                off=$(grep -abo $'\x1f\x8b' "${img}" 2>/dev/null | head -n1 | cut -d: -f1)
+                if [[ -n "${off}" ]]; then
+                    initramfs_listing=$(dd if="${img}" bs=1 skip="${off}" 2>/dev/null \
+                        | gzip -dc 2>/dev/null | cpio -t 2>/dev/null)
+                else
+                    initramfs_listing=$(gzip -dc "${img}" 2>/dev/null | cpio -t 2>/dev/null)
+                fi
+            fi
+            # The 90 hook lives at var/lib/... in the image (dracut's
+            # canonical hook storage); it is reached at boot through the
+            # usr/lib/dracut/hooks -> var/lib symlink, which is therefore
+            # checked as well.
+            local entries=(
+                "etc/udev/rules.d/69-voidful-blkid.rules"
+                "etc/udev/rules.d/71-voidful-dm-uuid.rules"
+            )
+            if [[ "${single_prompt}" -eq 1 ]]; then
+                entries=(
+                    "etc/udev/rules.d/66-voidful-crypt.rules"
+                    "etc/udev/rules.d/69-voidful-blkid.rules"
+                    "etc/udev/rules.d/71-voidful-dm-uuid.rules"
+                    "usr/lib/dracut/voidful-crypt-unlock.sh"
+                    "var/lib/dracut/hooks/initqueue/finished/90-voidful-crypt.sh"
+                    "usr/lib/dracut/hooks"
+                )
+            fi
+            local entry
+            for entry in "${entries[@]}"; do
+                if grep -qxF "${entry}" <<< "${initramfs_listing}"; then
+                    echo "  [PASS] initramfs contains ${entry}"
+                    ((PASSED++)) || true
+                elif [[ -z "${initramfs_listing}" ]]; then
+                    echo "  [INFO] Cannot inspect initramfs (no lsinitramfs/lsinitrd/cpio) — skipping ${entry}"
+                else
+                    echo "  [FAIL] initramfs missing ${entry}"
+                    ((FAILED++)) || true
+                fi
+                ((TOTAL++)) || true
+            done
+        fi
+    fi
 
     echo ""
 

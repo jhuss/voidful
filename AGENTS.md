@@ -74,6 +74,10 @@ Void Linux uses **runit** as its init system. **systemd is NOT available and MUS
 │   ├── clone.sh               # System clone operations (tar-based rootfs copy)
 │   ├── cleanup.sh             # Post-clone package removal and system cleanup
 │   └── chroot_tasks.sh        # Post-install chroot configuration (hostname, locale, users, bootloader)
+├── post_install.sh          # Standalone post-install runner (installed system)
+├── post_install/              # Post-install task scripts (index.sh, common.sh, task scripts; run by stage 8)
+├── assets/
+│   └── grub_theme/            # GRUB theme content (Catppuccin-based, installed as 'void')
 ├── configs/
 │   ├── example-uefi.conf      # UEFI + ext4 example configuration
 │   ├── example-bios-ext4.conf # BIOS + ext4 example configuration

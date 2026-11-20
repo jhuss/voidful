@@ -26,16 +26,24 @@ This document lists features that the voidful installer does **not** currently s
 |---------|--------|-------|
 | **LUKS passphrase** | ✅ Supported | All LUKS partitions share one passphrase. Per-partition passphrases are not supported. |
 | **LUKS keyfile** | ✅ Supported | Keyfile mode is supported via `LUKS_KEYFILE`. |
-| **Passphrase + keyfile** | ✅ Supported | Both can be set simultaneously for automated boot (keyfile) with interactive fallback (passphrase). |
+| **Passphrase + keyfile** | ✅ Supported | Both can be set simultaneously: the keyfile automates post-install mounts of LUKS partitions; at boot the keyfile is on the decrypted root (not in the initramfs), so the passphrase prompt is the interactive fallback (see Boot Edge Cases). |
 | **LUKS + Btrfs** | ✅ Supported | See `docs/luks.md` for LUKS + Btrfs subvolume mount order. |
-| **Multiple LUKS partitions** | ✅ Supported | Multiple encrypted partitions are supported with the same passphrase. |
+| **Multiple LUKS partitions** | ✅ Supported | Multiple encrypted partitions are supported with the same passphrase. With 2+ LUKS partitions, a LUKS root, `LUKS_PASSPHRASE` set and `LUKS_KEYFILE` unset, the boot prompt appears **once** (single-prompt mode — see `docs/luks.md`), not once per partition. |
+
+### Boot Edge Cases (LUKS)
+
+| Case | Behavior | Why |
+|------|----------|-----|
+| **Non-LUKS root + LUKS non-root partitions** | Per-device prompt (one per encrypted partition) | Single-prompt mode requires the root to be LUKS: the shared keyfile lives on the decrypted root, which cannot be read before the root itself is unlocked. dracut therefore unlocks the non-root devices with individual prompts. |
+| **`LUKS_KEYFILE` set (keyfile mode)** | Per-device prompt (one per encrypted partition) | The user keyfile is intentionally **not** copied into the initramfs (it stays on the decrypted root only). At boot, dracut cannot read it yet, so it falls back to the interactive passphrase prompt for every `rd.luks.uuid` device. The passphrase (LUKS slot 0) always works; the keyfile automates post-install mounts, not the initial boot. |
 
 ### Bootloader
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| **GRUB** | ✅ Supported | Both UEFI and BIOS modes. `grub-install --bootloader-id=void_grub --recheck`. |
+| **GRUB** | ✅ Supported | Both UEFI and BIOS modes. `grub-install --bootloader-id=void_grub --recheck`. UEFI additionally guarantees the `/EFI/BOOT/BOOTxx.EFI` fallback, verifies the NVRAM entry, and detects Secure Boot (see `docs/user_config.md`, "UEFI Boot Hardening"). |
 | **systemd-boot** | ❌ Not supported | Only GRUB is supported as a bootloader. |
+| **Secure Boot** | ❌ Not supported | voidful installs **unsigned** GRUB. With Secure Boot enabled, the firmware rejects the unsigned image and reports "no bootable OS". The installer detects Secure Boot (via the `SecureBoot` EFI variable) and warns explicitly; the user must disable Secure Boot in the firmware settings. No offline remedy exists (signing GRUB or shipping shim requires a key or network access). |
 | **No bootloader** | ✅ Supported | Set `BOOTLOADER="none"` to skip bootloader installation (the grub packages are also removed during cleanup). |
 
 ### System Configuration
@@ -44,7 +52,7 @@ This document lists features that the voidful installer does **not** currently s
 |---------|--------|-------|
 | **Wireless networks** | ⚠️ Partial | Static and DHCP wired networks are supported. Wireless requires manual configuration via `wpa_supplicant`. |
 | **Multiple users** | ❌ Not supported | Only one regular user can be created (`CREATE_USER="yes"`). |
-| **Custom runit services** | ✅ Supported | Via `ENABLED_SERVICES` comma-separated string (parsed into an array during service enabling). |
+| **Custom runit services** | ✅ Supported | The stock layout is restored in the chroot (real live-ISO `/var/service` directory replaced by the stock symlink to `/run/runit/runsvdir/current`); `ENABLED_SERVICES` are linked into the watched `default` runsvdir alongside the 12-service live base set. |
 | **Locale generation** | ✅ Supported | Single locale via `LOCALE` variable. |
 | **Install-time package list** | ❌ Not supported | No `INSTALL_PACKAGES` support (removed — it required network `xbps-install -Sy`). The offline clone installs only the live ISO's rootfs; add packages post-installation. |
 
@@ -72,8 +80,8 @@ grub-probe: error: failed to get canonical path of `devtmpfs'.
 
 This is **not** a bootloader failure and does not occur on real hardware. The minimal live initramfs does not fully
 initialize the kernel block device (`/dev/vda`) before the post-clone GRUB step runs, so `grub-probe` cannot resolve the
-drive geometry in `devtmpfs`. On real hardware — which has a complete `udev`/`systemd` stack — `/dev/vda` is fully
-initialized by the time GRUB installs (installed to its MBR; see `_install_grub()`), so this warning never appears.
+drive geometry in `devtmpfs`. On real hardware — which has a complete `eudev` (or `mdev`) device-manager stack — `/dev/vda` is
+fully initialized by the time GRUB installs (installed to its MBR; see `_install_grub()`), so this warning never appears.
 
 If you observe these messages during automated testing, they are an environment artifact of the minimal live session,
 not a regression in bootloader installation.

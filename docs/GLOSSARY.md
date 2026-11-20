@@ -61,7 +61,7 @@ Variables auto-detected or derived by the installer, not set in config files:
 - `ARCH` — Architecture from `xbps-uhelper arch` (set in pre-flight, logged for information only)
 
 ### Override Priority
-The resolution order for configuration values (highest first): (1) CLI arguments (applied after the config file is sourced) → (2) Config file → (3) Environment variables → (4) Hardcoded defaults. A fixed set of environment variables (`LUKS_PASSPHRASE`, `LUKS_KEYFILE`, `ROOT_PASS`, `USER_PASS`, `END_ACTION_SCRIPT`, `END_ACTION_FUNC`) are read only when the config file does not set them — the sourced config file wins over the environment, and CLI arguments win over both.
+The resolution order for configuration values (highest first): (1) CLI arguments (applied after the config file is sourced) → (2) Config file → (3) Environment variables → (4) Hardcoded defaults. A fixed set of environment variables (`LUKS_PASSPHRASE`, `LUKS_KEYFILE`, `ROOT_PASS`, `USER_PASS`, `POST_INSTALLATION_SCRIPT`) are read only when the config file does not set them — the sourced config file wins over the environment, and CLI arguments win over both.
 
 ---
 
@@ -239,19 +239,20 @@ The default user account on the Void Linux live ISO (`anon`). Removed during pos
 ## 9. End-Actions
 
 ### End-Action
-The configurable post-install behavior after teardown completes. Set via `END_ACTION` variable.
+The configurable post-install power behavior after teardown completes. Set via `END_ACTION` variable (`shutdown` (default), `reboot`, `none`). Post-install work that needs the installed system is done by the `POST_INSTALLATION_SCRIPT` stage, which runs **before** teardown.
 
 ### End-Action Modes
 | Mode | Description | Context |
 |------|-------------|---------|
 | `shutdown` | Run `poweroff` | Default |
 | `reboot` | Run `reboot` | — |
-| `script` | Execute a user script file (`END_ACTION_SCRIPT`) | Subprocess |
-| `func` | Call a user-defined bash function (`END_ACTION_FUNC`) | Same shell |
 | `none` | Do nothing — leave the system running (no action) | — |
 
-### END_ACTION_SCRIPT / END_ACTION_FUNC
-Environment variables specifying the script path or function name for `script`/`func` end-action modes.
+### POST_INSTALLATION_SCRIPT
+Optional variable: path to a bash script executed in a subprocess by `stage_post_install()` before `stage_teardown()` (target still mounted, LUKS mappers open). Unset: the stage is skipped; missing file: hard error (exit 1); a non-zero exit propagates under `set -e`.
+
+### Post-Install Standalone Runner
+`post_install.sh`: standalone entrypoint running the self-contained `post_install/` task suite on the installed booted system (`ROOT_DIR=/`, no chroot). Installer-context counterpart is `post_install/index.sh` (stage 8).
 
 ---
 
@@ -297,7 +298,7 @@ Periodic status messages during long-running operations (e.g., "Still cloning...
 ## 12. Void Linux Specifics
 
 ### runit
-The init system used by Void Linux. Services are enabled via `ln -s /etc/sv/<service> /var/service/<service>` and disabled via `rm /var/service/<service>`. Service names follow `^[a-z_][a-z0-9_-]*$` naming convention.
+The init system used by Void Linux. Services are enabled via `ln -s /etc/sv/<service> /var/service/<service>` on a booted system (`.../runsvdir/default/<service>` on an unbooted one) and disabled via `rm /var/service/<service>`. Service names follow `^[a-z_][a-z0-9_-]*$` naming convention.
 
 ### xbps
 The Void Linux package manager. Used for:

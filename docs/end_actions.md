@@ -4,62 +4,60 @@ After installation completes, support configurable post-install behavior via the
 
 - `shutdown` (default): run `poweroff` (unmount + sync already done by Teardown step)
 - `reboot`: run `reboot` (unmount + sync already done by Teardown step)
-- `script`: execute a user-provided script (passed via environment variables like `TARGET_DIR`)
-- `func`: call a user-defined bash function
 - `none`: do nothing — the system is left running with no action (the installer simply exits `0`)
 
-## Mode Comparison
+`END_ACTION` is power actions only. Post-install work that needs the installed
+system (e.g. copying a GRUB theme into `/boot/grub/themes/`) belongs in the
+optional `POST_INSTALLATION_SCRIPT` (below), not in `END_ACTION`.
 
-| Aspect | `script` | `func` |
-|--------|----------|--------|
-| **Execution context** | Subprocess (child shell) | Same shell (no subprocess) |
-| **Can modify installer state** | ❌ No | ✅ Yes |
-| **Can call installer functions** | ❌ No | ✅ Yes |
-| **Environment variables** | ✅ Inherited | ✅ Inherited |
-| **Error propagation** | A failing script terminates the installer under `set -e` (child's exit code propagates) | Exit code terminates installer immediately |
-| **Setup required** | Script file path + `chmod +x` | Function definition + `export -f` |
-| **Debugging** | Easier — separate file | Harder — same shell |
-| **Use case** | Simple post-install tasks | Complex logic needing installer state |
+## POST_INSTALLATION_SCRIPT
+
+An **optional** variable: path to a bash script executed by `stage_post_install()`
+in a **subprocess** (`bash <path>` — it cannot touch installer state and cannot
+call installer functions). The stage runs **before** `stage_teardown()`:
+`${TARGET_DIR}` is still mounted, LUKS mappers are still open, and the chroot
+bind mounts are already unmounted (last step of `configure_chroot()`). A script
+that needs the installed system writes directly to `${TARGET_DIR}` or re-enters
+the chroot itself.
+
+- Unset: the stage is skipped.
+- Missing file: hard error (`exit 1`).
+- A non-zero exit from the script propagates under `set -e`.
+- Relative paths resolve against the installer's CWD (the repo dir, where the
+  harness cd's before running).
+
+```bash
+POST_INSTALLATION_SCRIPT="/path/to/post-install.sh"
+END_ACTION="shutdown"   # power action still applies afterwards
+```
+
+The repo includes `post_install/index.sh` (an index that runs
+`post_install/install_grub_theme.sh`) and `assets/grub_theme/`; the example
+configs point `POST_INSTALLATION_SCRIPT` at the index.
+The standalone runner for the same task suite on the installed system is
+`./post_install.sh` (docs/post_install.md).
+
+### Migration from the removed `script`/`func` modes
+
+| Old | New |
+|-----|-----|
+| `END_ACTION="script"` + `END_ACTION_SCRIPT=/path/to/post-install.sh` | `POST_INSTALLATION_SCRIPT=/path/to/post-install.sh` (plus a power `END_ACTION`: `shutdown`, `reboot`, or `none`) |
+| `END_ACTION="func"` + `END_ACTION_FUNC=my_post_install` | Move the function body into a script file; `POST_INSTALLATION_SCRIPT=/path/to/script.sh` (`func` mode no longer exists) |
+
+Old `script`/`func` values of `END_ACTION` now fail with `log_error` and exit
+code `9` (unknown value). The `END_ACTION_SCRIPT` and `END_ACTION_FUNC`
+environment variables are no longer read.
 
 ## Implementation Pattern
 
-The `stage_end_action()` function executes the configured post-install action based on `END_ACTION`. Unmounting and syncing are handled by the Teardown step (step 7 in the pipeline) before `stage_end_action()` is called.
-
-### `script` Mode
-
-Expects `END_ACTION_SCRIPT` env var pointing to script path. The script receives `TARGET_DIR` as an environment variable.
-
-```bash
-export END_ACTION="script"
-export END_ACTION_SCRIPT="/path/to/post-install.sh"
-```
-
-The script runs **outside** the chroot, after teardown. It inherits all installer environment variables but cannot modify the installer's shell state.
-
-### `func` Mode
-
-Expects the user to define a custom function before running the installer. The function name **must match** the value of `END_ACTION_FUNC`.
-
-> **⚠️ Important:** Bash functions do NOT export across shell boundaries by default. For `END_ACTION=func` to work, the function **MUST** be defined in the **parent shell** and **exported** via `export -f`. Without `export -f`, the function will not be found in the installer subprocess.
-
-```bash
-export END_ACTION="func"
-export END_ACTION_FUNC="my_post_install"
-
-my_post_install() {
-  log_info "Running custom post-install function"
-}
-export -f my_post_install
-
-./install.sh
-```
+The `stage_end_action()` function executes the configured post-install action based on `END_ACTION`. Unmounting and syncing are handled by the Teardown step (step 7 in the pipeline) before `stage_end_action()` is called. The `stage_post_install()` stage runs between `stage_chroot()` and `stage_teardown()` and is skipped when `POST_INSTALLATION_SCRIPT` is unset.
 
 ### Safety Notes
 
 - `stage_end_action()` is called after the Teardown step completes (unmount + sync already done)
-- All modes only execute the configured action (shutdown, reboot, script, func, or none)
-- `script` mode validates that `END_ACTION_SCRIPT` is set before proceeding
-- `func` mode validates that `END_ACTION_FUNC` is set before proceeding
+- `stage_post_install()` runs **before** the Teardown step, while the target is still mounted and LUKS mappers are open
+- All modes only execute the configured action (shutdown, reboot, or none)
+- `POST_INSTALLATION_SCRIPT` is validated (file exists) before execution; a missing file is a hard error
 - Invalid `END_ACTION` values result in a `log_error` and exit code `9`
 
 ### Double Unmount Handling

@@ -138,6 +138,12 @@ The keyfile is referenced by the crypttab entry and used by dracut at boot time.
 | Keyfile only | Unset | Set | Unlock via keyfile at boot |
 | Both | Set | Set | Try keyfile first, fall back to passphrase prompt |
 
+**Multiple LUKS partitions + passphrase only** (the most common setup): the installer
+generates a single shared keyfile on the target (see [Single-Prompt Mode](#single-prompt-mode-multiple-luks-partitions-same-passphrase)),
+so the boot prompt appears **once**, not once per partition. The passphrase still
+exists in LUKS slot 0 of every partition, so typing the passphrase manually at the
+prompt (e.g. if the keyfile is missing) also works.
+
 ## Mount Order
 
 1. Open LUKS with `cryptsetup open` (creates `/dev/mapper/luks-<name>`)
@@ -158,29 +164,26 @@ When combining LUKS encryption with Btrfs subvolumes, the mount order is critica
 
 ## crypttab Configuration
 
-LUKS partitions require a `/etc/crypttab` entry for initramfs decryption. The UUID must be sourced from the **raw block device** (not `/dev/mapper/`).
+LUKS partitions require a `/etc/crypttab` entry for initramfs decryption. The UUID must be sourced from the **raw block device** (not `/dev/mapper/`). `_setup_crypttab()` selects the keyfile column per credential mode:
 
-### Passphrase Only
-
-```bash
-echo "luks-root UUID=$(blkid -s UUID -o value /dev/sda2) none luks" > "${TARGET_DIR}/etc/crypttab"
-```
-
-### Keyfile Only
+| Mode | Keyfile column |
+|------|----------------|
+| Single-prompt mode (2+ LUKS partitions, `LUKS_PASSPHRASE` set, `LUKS_KEYFILE` unset) | `/etc/cryptsetup-keys/luks-shared.key` |
+| `LUKS_KEYFILE` set (any other mode) | `/etc/cryptsetup-keys/<basename of LUKS_KEYFILE>` |
+| Passphrase only, single LUKS partition | `none` (interactive prompt at boot) |
 
 ```bash
-# Keyfile basename is used (e.g., luks.key)
-echo "luks-root UUID=$(blkid -s UUID -o value /dev/sda2) /etc/cryptsetup-keys/luks.key luks" > "${TARGET_DIR}/etc/crypttab"
+# Single-prompt mode: the shared keyfile is written by _write_shared_luks_keyfile()
+echo "luks-root UUID=$(blkid -s UUID -o value /dev/sda2) /etc/cryptsetup-keys/luks-shared.key luks" >> "${TARGET_DIR}/etc/crypttab"
+
+# Keyfile mode: the user-supplied keyfile is copied by _copy_luks_keyfile()
+echo "luks-root UUID=$(blkid -s UUID -o value /dev/sda2) /etc/cryptsetup-keys/luks.key luks" >> "${TARGET_DIR}/etc/crypttab"
+
+# Passphrase-only mode (single LUKS partition): interactive prompt
+echo "luks-root UUID=$(blkid -s UUID -o value /dev/sda2) none luks" >> "${TARGET_DIR}/etc/crypttab"
 ```
 
-### Both Passphrase and Keyfile
-
-```bash
-# Same entry — cryptsetup tries keyfile first, falls back to passphrase
-echo "luks-root UUID=$(blkid -s UUID -o value /dev/sda2) /etc/cryptsetup-keys/luks.key luks" > "${TARGET_DIR}/etc/crypttab"
-```
-
-When both are configured, the crypttab entry specifies the keyfile path. cryptsetup tries the keyfile first; if not found, it falls back to prompting for the passphrase (which is stored in LUKS slot 0). The `luks` option enables passphrase fallback automatically.
+In every mode the `luks` option keeps the interactive passphrase fallback available: if the keyfile is missing at boot, cryptsetup prompts for the passphrase stored in LUKS slot 0.
 
 ## fstab Configuration
 
@@ -208,19 +211,41 @@ LUKS decryption at boot requires proper initramfs configuration via dracut. The 
 
 ### LUKS Systems
 
-The installer uses **Approach 1: unencrypted /boot**. GRUB reads the kernel and initramfs from the unencrypted boot partition. The initramfs handles LUKS decryption via the `cryptdevice` kernel parameter.
+The installer uses **Approach 1: unencrypted /boot**. GRUB reads the kernel and initramfs from the unencrypted boot partition. The initramfs handles LUKS decryption via the `rd.luks.*` kernel parameters.
 
-1. Write `hostonly=yes` to `${TARGET_DIR}/etc/dracut.conf.d/hostonly.conf` to ensure cryptsetup modules are included in the initramfs.
-2. Build the LUKS kernel command line (`_build_luks_cmdline`: one `cryptdevice=UUID=<uuid>:luks-<name>` per LUKS partition, plus `root=/dev/mapper/luks-root` for a LUKS root, plus `rootflags=subvol=<subvol>` for a btrfs root with a subvolume).
-3. Run `dracut --force --add crypt --add-drivers ahci --kernel-cmdline "<the cmdline>"` to rebuild the initramfs with LUKS support.
+1. Write `hostonly_cmdline=no` to `${TARGET_DIR}/etc/dracut.conf.d/hostonly.conf`. This keeps dracut in host-only mode (so the `crypt` module and LUKS support are included) but **suppresses dracut's automatic kernel command-line generation** — with it on, dracut would synthesize its own `rd.luks.uuid=` entries for every `/dev/mapper/luks-*` device it detects (with dracut's own default naming), which collide with the explicit `rd.luks.uuid=` / `rd.luks.name=` parameters the installer writes to GRUB. With `hostonly_cmdline=no`, dracut also skips its automatic `initqueue` `finished` checks, so the installer provides the mapper-wait check itself (step 2 below).
+2. Stage the LUKS boot files in `${TARGET_DIR}/.voidful-dracut/` (`_generate_luks_boot_files`): the two voidful udev rules (`69-voidful-blkid.rules`, `71-voidful-dm-uuid.rules`) in **all** LUKS modes — see [Staged Udev Rules](#staged-udev-rules-all-luks-modes) — plus, in single-prompt mode only (`_luks_single_prompt`), a udev rule, an unlock script, and a `finished` hook — see [Single-Prompt Mode](#single-prompt-mode-multiple-luks-partitions-same-passphrase) for what each contains.
+3. Build the LUKS kernel command line (`_build_luks_cmdline`: `rd.luks.uuid=<uuid>` for the root partition in single-prompt mode, one `rd.luks.uuid=<uuid>` per LUKS partition otherwise, plus `rd.luks.name=<uuid>=luks-<name>` to pin the mapper name, plus `root=/dev/mapper/luks-root` for a LUKS root, plus `rootflags=subvol=<subvol>` for a btrfs root with a subvolume).
+4. Run `dracut --force --add crypt --add-drivers ahci -i <staging>/<file> /usr/lib/dracut/<target> …` (one `-i` per staged file) to rebuild the initramfs with LUKS support — **without passing the command line to dracut** (see below) — then remove the staging directory.
 
 The `crypt` module (module `90crypt`) handles LUKS decryption and processes `/etc/crypttab`. In Void Linux's dracut, LUKS support is built into the `crypt` module — there is no separate `luks` module. The `--add-drivers ahci` ensures the AHCI disk driver is included for disk detection.
 
-**Why `--kernel-cmdline` is required:** dracut's `parse-crypt` hook generates the LUKS
-udev rules from the kernel command line (`rd.luks.uuid`, PARTUUID, SERIAL, or
-`rd.auto`). Without `--kernel-cmdline`, the built initramfs has no `cryptdevice`/`root`/
-`rootflags` parameters, so the LUKS root is never decrypted at boot. The same command
-line is written to `GRUB_CMDLINE_LINUX` so GRUB passes it to the kernel.
+**Why `rd.luks.*` instead of `cryptdevice=`:** the kernel parameter dracut's `parse-crypt` hook actually consumes is `rd.luks.uuid` (see [Kernel Command Line](#kernel-command-line)). `cryptdevice=` is a kernel (dm-crypt) parameter, not a dracut one: in dracut 105 (Void's dracut) it is never read, so an initramfs built with only `cryptdevice=` parameters never decrypts the root. The installer therefore emits `rd.luks.uuid=`/`rd.luks.name=` (which also fixes boot for the single-partition LUKS case, which previously had no working `rd.luks` entry at all).
+
+**Why GRUB is the single source of the LUKS cmdline:** dracut's `parse-crypt` hook
+generates the LUKS udev rules from the kernel command line (`rd.luks.uuid`,
+PARTUUID, SERIAL, or `rd.auto`) at **boot time**; `getcmdline` assembles that line
+by concatenating the initramfs's `/etc/cmdline.d/*`, `/etc/cmdline`, and the
+kernel's `/proc/cmdline`. The installer therefore writes the command line to
+`GRUB_CMDLINE_LINUX` — the kernel receives the `rd.luks.*`/`root`/`rootflags`
+parameters exactly once, from GRUB — and builds the initramfs without baking the
+same string into `/etc/cmdline.d/`. Baking it there too would duplicate every
+parameter: `parse-crypt` would iterate `rd.luks.uuid` **twice**, and its
+`_cryptgetargsname` accumulates the mapper name per occurrence, producing a doubled
+name (e.g. `luksname="luks-root luks-root"`) that `cryptroot-ask` rejects with an
+`[: Illegal number: luks-root` dash error (inoffensive — the system still boots and
+prompts once — but visible noise on every boot). `hostonly_cmdline=no` (step 1)
+additionally keeps dracut from auto-generating its own `cmdline.d` entries from
+`/etc/crypttab` at build time, so GRUB stays the only decrypt source at boot.
+
+**Serial console (`console=ttyS0`) is e2e-only:** `_build_luks_cmdline` appends
+`console=ttyS0` only when `VOIDFUL_SERIAL_CONSOLE=1` (injected by
+`tests/qemu_boot_test.sh`, whose console feeder answers the prompt on the VM's
+serial pty). On real hardware the variable is unset, the parameter is absent from
+the kernel cmdline and from `GRUB_CMDLINE_LINUX`, and the kernel's active console
+stays the default (vga/EFI video) — the prompt appears on the physical screen. (An
+unconditional `console=ttyS0` makes the unconnected serial port the active console,
+so the prompt is printed where no one can see it and the screen freezes after GRUB.)
 
 ### Non-LUKS Systems
 
@@ -239,9 +264,25 @@ GRUB (reads from unencrypted /boot or /boot/efi)
   ↓
 vmlinuz + initramfs (read from unencrypted /boot)
   ↓
-initramfs executes dracut → reads cryptdevice from kernel cmdline
+initramfs executes dracut → reads rd.luks.* from kernel cmdline
   ↓
-cryptsetup opens each LUKS partition → /dev/mapper/luks-root, /dev/mapper/luks-home, ...
+69-voidful-blkid.rules probes the LUKS partitions (sets ID_FS_TYPE/ID_FS_UUID —
+the ISO's eudev rules only probe cciss/nbd)
+  ↓
+the 70-luks-<name>.rules file 30-parse-crypt.sh generated at build time
+(requires ID_FS_TYPE==crypto_LUKS + a UUID match) queues the root device →
+cryptsetup prompts ONCE (single-prompt mode)
+  ↓
+root LUKS opens → /dev/mapper/luks-root → 66-voidful-crypt.rules queues the unlock script
+  ↓
+unlock script temporarily mounts the open root read-only, opens the remaining
+LUKS partitions with the shared keyfile → /dev/mapper/luks-home, ...
+  ↓
+each opened mapper fires a change event → 59-persistent-storage-dm.rules imports
+DM_UUID → 71-voidful-dm-uuid.rules creates the /dev/disk/by-id/dm-uuid-*
+symlinks → the per-uuid finished check appended at build time passes
+  ↓
+the custom 90-voidful-crypt.sh finished hook sees all mappers present → boot loop ends
   ↓
 kernel mounts /dev/mapper/luks-root / (subvol from rootflags, when the root is a btrfs subvolume)
   ↓
@@ -250,19 +291,31 @@ runit's mount service runs `mount -a` → mounts remaining fstab entries (e.g. /
 
 ### Kernel Command Line
 
-The `cryptdevice` parameter tells the initramfs which partition to decrypt. One `cryptdevice=` parameter is generated **for every LUKS partition** — dracut's `parse-crypt` hook creates one udev rule per `rd.luks.uuid` value, so a LUKS partition without a `cryptdevice` parameter is never decrypted at boot and its fstab entry cannot mount:
+The `rd.luks.uuid` parameter tells the initramfs which partition to decrypt, and `rd.luks.name` pins the mapper name. dracut's `parse-crypt` hook creates one udev rule per `rd.luks.uuid` value, so a LUKS partition **without** an `rd.luks.uuid` parameter is never touched by dracut at boot — which is exactly what single-prompt mode relies on for the non-root partitions (they are unlocked by the installer's own unlock script instead).
+
+Per-partition mode (any of: no LUKS root, `LUKS_KEYFILE` set, or a single LUKS partition) — one `rd.luks.uuid` **per LUKS partition**:
 
 ```
-cryptdevice=UUID=<luks-root-uuid>:luks-root cryptdevice=UUID=<luks-home-uuid>:luks-home
+rd.luks.uuid=<luks-root-uuid> rd.luks.name=<luks-root-uuid>=luks-root rd.luks.uuid=<luks-home-uuid> rd.luks.name=<luks-home-uuid>=luks-home
 ```
 
-- `UUID=<luks-uuid>`: UUID of the raw LUKS partition (not the mapper)
-- `luks-root` / `luks-home`: Name of the mapper device (`/dev/mapper/luks-root`, `/dev/mapper/luks-home`)
+Single-prompt mode (2+ LUKS partitions, root is LUKS, `LUKS_PASSPHRASE` set, `LUKS_KEYFILE` unset) — only the **root** partition gets an `rd.luks.uuid`:
+
+```
+rd.luks.uuid=<luks-root-uuid> rd.luks.name=<luks-root-uuid>=luks-root
+```
+
+- `rd.luks.uuid=<luks-uuid>`: UUID of the raw LUKS partition (not the mapper)
+- `rd.luks.name=<uuid>=luks-<name>`: pins the mapper name (`/dev/mapper/luks-root`, `/dev/mapper/luks-home`) so the name matches the crypttab entry, the fstab references, and the unlock script regardless of dracut's default naming
 
 The installer automatically generates these parameters in `/etc/default/grub`:
 
 ```bash
-GRUB_CMDLINE_LINUX="cryptdevice=UUID=xxxx-xxxx:luks-root cryptdevice=UUID=yyyy-yyyy:luks-home root=/dev/mapper/luks-root"
+# Per-partition mode
+GRUB_CMDLINE_LINUX="rd.luks.uuid=xxxx-xxxx rd.luks.name=xxxx-xxxx=luks-root rd.luks.uuid=yyyy-yyyy rd.luks.name=yyyy-yyyy=luks-home root=/dev/mapper/luks-root"
+
+# Single-prompt mode
+GRUB_CMDLINE_LINUX="rd.luks.uuid=xxxx-xxxx rd.luks.name=xxxx-xxxx=luks-root root=/dev/mapper/luks-root"
 ```
 
 `root=/dev/mapper/luks-root` is only added when the root partition itself is LUKS.
@@ -270,7 +323,7 @@ GRUB_CMDLINE_LINUX="cryptdevice=UUID=xxxx-xxxx:luks-root cryptdevice=UUID=yyyy-y
 When the root is a btrfs subvolume (defined with `--subvol`), `rootflags=subvol=<subvol>` is appended to the same line:
 
 ```bash
-GRUB_CMDLINE_LINUX="cryptdevice=UUID=xxxx-xxxx:luks-root cryptdevice=UUID=yyyy-yyyy:luks-home root=/dev/mapper/luks-root rootflags=subvol=@"
+GRUB_CMDLINE_LINUX="rd.luks.uuid=xxxx-xxxx rd.luks.name=xxxx-xxxx=luks-root root=/dev/mapper/luks-root rootflags=subvol=@"
 ```
 
 Without `rootflags`, the kernel mounts the **top-level (default) subvolume**, which is empty — the rootfs lives in the named subvolume (`@`), so the system would boot into an empty root.
@@ -282,7 +335,7 @@ GRUB does **NOT** use cryptodisk. It reads the kernel and initramfs from the une
 The installer **preserves** all existing settings in `/etc/default/grub` and only updates what's needed:
 
 - `GRUB_TERMINAL_OUTPUT` → set to `console` if not already present
-- `GRUB_CMDLINE_LINUX` → **created** with one `cryptdevice=UUID=xxxx:luks-<name>` parameter per LUKS partition, plus `root=/dev/mapper/luks-root` when the root partition is LUKS, plus `rootflags=subvol=<subvol>` when the root is a btrfs subvolume. The `cryptdevice=` lines tell the initramfs which partitions to decrypt; `root=/dev/mapper/luks-root` tells the kernel which decrypted device is root (required for BIOS boot, and appended by grub-mkconfig for EFI too); `rootflags=subvol=@` tells the kernel which btrfs subvolume is root. (Void Linux default config has `GRUB_CMDLINE_LINUX_DEFAULT` but not `GRUB_CMDLINE_LINUX`, so we create `GRUB_CMDLINE_LINUX` with these parameters)
+- `GRUB_CMDLINE_LINUX` → **created** with `rd.luks.uuid=xxxx rd.luks.name=xxxx=luks-<name>` for each LUKS partition that should be unlocked by dracut (all of them in per-partition mode, only the root in single-prompt mode), plus `root=/dev/mapper/luks-root` when the root partition is LUKS, plus `rootflags=subvol=<subvol>` when the root is a btrfs subvolume. The `rd.luks.*` parameters tell the initramfs which partitions to decrypt; `root=/dev/mapper/luks-root` tells the kernel which decrypted device is root (required for BIOS boot, and appended by grub-mkconfig for EFI too); `rootflags=subvol=@` tells the kernel which btrfs subvolume is root. (Void Linux default config has `GRUB_CMDLINE_LINUX_DEFAULT` but not `GRUB_CMDLINE_LINUX`, so we create `GRUB_CMDLINE_LINUX` with these parameters)
 
 ```bash
 # /etc/default/grub (preserved settings + LUKS additions)
@@ -292,14 +345,14 @@ GRUB_GFXMODE=auto
 GRUB_DISABLE_OS_PROBER=false
 GRUB_TERMINAL_OUTPUT=console
 GRUB_CMDLINE_LINUX_DEFAULT="loglevel=4"
-GRUB_CMDLINE_LINUX="cryptdevice=UUID=xxxx-xxxx:luks-root cryptdevice=UUID=yyyy-yyyy:luks-home root=/dev/mapper/luks-root"
+GRUB_CMDLINE_LINUX="rd.luks.uuid=xxxx-xxxx rd.luks.name=xxxx-xxxx=luks-root rd.luks.uuid=yyyy-yyyy rd.luks.name=yyyy-yyyy=luks-home root=/dev/mapper/luks-root"
 ```
 
 The generated `grub.cfg` will look like:
 
 ```bash
 menuentry 'Void GNU/Linux' {
-    linux /boot/vmlinuz-6.12.11_1 root=/dev/mapper/luks-root ro cryptdevice=UUID=xxxx-xxxx:luks-root cryptdevice=UUID=yyyy-yyyy:luks-home loglevel=4
+    linux /boot/vmlinuz-6.12.11_1 root=/dev/mapper/luks-root ro rd.luks.uuid=xxxx-xxxx rd.luks.name=xxxx-xxxx=luks-root rd.luks.uuid=yyyy-yyyy rd.luks.name=yyyy-yyyy=luks-home loglevel=4
     initrd /boot/initramfs-6.12.11_1.img
 }
 ```
@@ -344,7 +397,7 @@ GRUB cannot read from an encrypted partition (without cryptodisk, which is not u
 
 1. **`/boot/efi`** (UEFI only) — UEFI firmware loads GRUB EFI binary from here
 2. **`/boot`** — GRUB reads kernel and initramfs from here (unencrypted)
-3. The initramfs handles LUKS decryption via the `cryptdevice` parameter
+3. The initramfs handles LUKS decryption via the `rd.luks.*` parameters
 
 ### Validation
 
@@ -418,10 +471,48 @@ By default, all LUKS partitions share the **same passphrase** (`LUKS_PASSPHRASE`
 
 If `LUKS_KEYFILE` is set, the same keyfile is added to all LUKS partitions via `cryptsetup luksAddKey`, and the same keyfile path is used in each partition's crypttab entry.
 
+### Staged Udev Rules (all LUKS modes)
+
+Two udev rules are staged in **every** LUKS mode (per-partition, keyfile, and single-prompt) and included into the initramfs via `dracut -i`. They close two gaps in the ISO's initramfs (eudev, dracut 105) that otherwise leave the boot stuck:
+
+| Staged file | Initramfs target | Purpose |
+|---|---|---|
+| `69-voidful-blkid.rules` | `/etc/udev/rules.d/69-voidful-blkid.rules` | Runs `IMPORT{builtin}="blkid"` on `add`/`change` for real disk partitions (`sd*`, `hd*`, `vd*`, `xvd*`, `nvme*n*`, `mmcblk*p*`, plus the ISO's own `cciss*`/`nbd*`). The ISO's eudev `59-persistent-storage.rules` only does this for `cciss`/`nbd`, so real partitions are never probed: `ID_FS_TYPE` stays unset and the `70-luks-<name>.rules` file that `30-parse-crypt.sh` generates at initramfs build time (which requires `ENV{ID_FS_TYPE}=="crypto_LUKS"` plus a UUID match) never fires — `cryptroot-ask` never runs, the **passphrase prompt never appears**, and dracut's loop times out after ~10-12 min (rd.retry 180, doubled by the per-iteration sleep; udevsettle + sleep 0.5) into `emergency_shell "Could not boot."` |
+| `71-voidful-dm-uuid.rules` | `/etc/udev/rules.d/71-voidful-dm-uuid.rules` | Creates the `/dev/disk/by-id/dm-uuid-$env{DM_UUID}` symlinks (CRYPT-* only) that the per-uuid `finished` check `30-parse-crypt.sh` appends at build time requires: `[ -e /dev/disk/by-id/dm-uuid-CRYPT-LUKS?-*<32hex>*-* ] \|\| exit 1`. eudev does not reliably create them: the LVM2 `13-dm-disk.rules` in the ISO's initramfs sorts before `59-persistent-storage-dm.rules`, so at the `change` event (the one that carries `DM_UUID` — 59 imports it via `dmsetup info` and skips `add` events entirely) 13 has already run with an empty `ENV`; at the `add` event `DM_UUID` is present only if the kernel uevent carries it. 71 runs after 59, so on the change event it creates the symlink regardless. dm-uuid format (cryptsetup `dm_prepare_uuid`): `CRYPT-LUKS1/2-<32hex>-<mappername>`. Without the symlink, the finished check fails for the same ~10-12 min. |
+
+Both rules sort around the dracut-generated `70-luks-<name>.rules` as required: 69 (the probe) before it, 71 (the symlink) after `59-persistent-storage-dm.rules`'s import.
+
+Boot timeline (all LUKS modes): partition `add` → 69 probes (sets `ID_FS_TYPE`/`ID_FS_UUID`) → 70 queues `cryptroot-ask` → user is prompted → mapper opens → `change` event → 59 imports `DM_UUID` → 71 creates the `dm-uuid` symlink → the appended per-uuid finished check passes. Single-prompt mode adds the unlock script + finished hook (below).
+
+### Single-Prompt Mode (multiple LUKS partitions, same passphrase)
+
+When 2+ partitions are LUKS, the root partition is LUKS, `LUKS_PASSPHRASE` is set, and `LUKS_KEYFILE` is unset, the installer deduplicates the boot prompt: **one** interactive prompt unlocks **all** partitions instead of one prompt per partition. The predicate is `_luks_single_prompt()`; the mode engages before the initramfs is built and switches three things:
+
+1. **A shared keyfile is written to the target** (`_write_shared_luks_keyfile`, chroot step 14b): `/etc/cryptsetup-keys/luks-shared.key`, `0400`, contains exactly the `LUKS_PASSPHRASE` bytes (no trailing newline). All crypttab entries point at it.
+2. **Only the root partition gets an `rd.luks.uuid`** kernel parameter (`_build_luks_cmdline`). The non-root partitions have no `rd.luks` entry, so dracut's `crypt` module never prompts for them — only the root device is queued and prompted (once).
+3. **Three staged files are included in the initramfs via `dracut -i`** (`_generate_luks_boot_files`, chroot step 15b, staging dir `${CHROOT_TARGET_DIR}/.voidful-dracut/`, removed after the build):
+
+   | Staged file | Initramfs target | Purpose |
+   |---|---|---|
+   | `66-voidful-crypt.rules` | `/etc/udev/rules.d/66-voidful-crypt.rules` | On any `dm-*` block device addition, queue the unlock script (`/sbin/initqueue --unique --onetime`) |
+   | `voidful-crypt-unlock.sh` | `/usr/lib/dracut/voidful-crypt-unlock.sh` | When the root mapper exists: `mount -r` the open root read-only, `cryptsetup luksOpen` each baked non-root device (by raw-disk UUID) with the shared keyfile from the mounted root, unmount. Wrapped in a subshell (initqueue job files are *sourced* into `init.sh`; a top-level `exit` would kill boot). Skips itself when the root mapper is absent (per-partition mode). |
+   | `voidful-crypt-finished.sh` | `/lib/dracut/hooks/initqueue/finished/90-voidful-crypt.sh` | Required because `hostonly_cmdline=no` suppresses dracut's automatic `finished` checks: without it, `check_finished` passes while non-root mappers are still missing and the boot loop would break early. It gates on `/dev/mapper/luks-<name>` for **every** LUKS partition (root and non-root). |
+
+   Boot sequence: the dracut loop prompts once (root, via `cryptroot-ask`), the root mapper appears → the udev rule queues the unlock script → the script unlocks the rest with the shared keyfile → the finished hook sees all mappers → the loop ends and the kernel mounts root.
+
+   **90-hook image location (do not "fix" the target):** the staging target is `/lib/dracut/hooks/initqueue/finished/90-voidful-crypt.sh`, but the built image stores it under `var/lib/dracut/hooks/...`. This is deliberate dracut behavior: the build creates `var/lib/dracut/hooks` (canonical hook storage) and a symlink bridge (`lib/dracut/hooks -> var/lib/dracut/hooks`, plus `usr/lib/dracut/hooks -> var/lib/dracut/hooks`), and `dracut -i`'s `mkdir -p` follows the bridge, so the file lands under `var/lib/...`. At boot, dracut-init scans `$_dir/dracut/hooks/<stage>/*.sh` for every `$_dir` in its libdirs (`/lib`, `/usr/lib`, …); the `usr/lib/dracut/hooks` symlink resolves into the `var/lib` tree, so the hook **does** execute.
+
+**Fallback:** because the passphrase is also in LUKS slot 0 of every partition, a missing shared keyfile (e.g. deleted on the target) degrades to the interactive per-partition prompt rather than a boot failure.
+
+**Not engaged** (per-device prompting) when: fewer than 2 LUKS partitions, the root is not LUKS (the shared keyfile cannot be reached before the root is decrypted — the non-root devices are then unlocked by dracut with individual prompts), or `LUKS_KEYFILE` is set (the user keyfile is intentionally **not** baked into the initramfs — it lives on the decrypted root, so dracut falls back to the passphrase prompt at boot; see `docs/limitations.md`).
+
+**Verification (e2e):** the QEMU boot-test harness boots the installed system and drives the serial console over tcp (`tests/vmconsole.sh`; see `docs/e2e_boot_test.md` — "Serial console (tcp)"): it races the dracut `Enter passphrase` prompt against the GRUB menu (in the normal case the installed GRUB is VGA-only, so the prompt wins and `LUKS_PASSPHRASE` is sent on its FIRST appearance — a sequential GRUB-first wait would leave the live prompt unanswered and its fallback Enters would land on it, burning dracut's retry attempts), and fails unless exactly one prompt line appears in the transcript — the single-prompt invariant.
+
 ## Security Considerations
 
 - `LUKS_PASSPHRASE` and `LUKS_KEYFILE` must never be committed to version control — export them before running the installer
-- Keyfiles stored on target at `/etc/cryptsetup-keys/` with restrictive permissions (`0400`, `root:root`)
-- Passphrase is stored only in the LUKS header, not on the filesystem
+- Keyfiles stored on target at `/etc/cryptsetup-keys/` with restrictive permissions (`0400`, `root:root`); the single-prompt shared keyfile (`luks-shared.key`) holds the passphrase bytes and is scoped to the same directory/permissions
+- Passphrase is stored only in the LUKS header, not on the filesystem; in single-prompt mode it is additionally present in `luks-shared.key` so non-root partitions unlock without re-prompting (the keyfile is on the encrypted root, unreadable without decrypting it first)
+- The user-supplied keyfile (`LUKS_KEYFILE`) is deliberately **not** copied into the initramfs — it stays on the decrypted root only
 - When both passphrase and keyfile are configured, the keyfile provides automated boot while the passphrase provides interactive fallback
 - dracut hostonly mode reduces the attack surface by excluding unnecessary drivers from the initramfs

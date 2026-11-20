@@ -2,7 +2,7 @@
 
 The installer shows real-time progress to the user during installation. Two levels of progress are supported:
 
-1. **Step progress** — Major installation stages, one `log_info` line per stage: `Stage 1: Pre-flight Check` … `Stage 8: End-Action` (there is no `[N/total]` counter and no `print_step()` function; the stage number is hardcoded in each `stage_*()` function in `install.sh`).
+1. **Step progress** — Major installation stages, one `log_info` line per stage: `Stage 1: Pre-flight Check` … `Stage 9: End-Action` (there is no `[N/total]` counter and no `print_step()` function; the stage number is hardcoded in each `stage_*()` function in `install.sh`).
 2. **Sub-step progress** — Periodic status messages during long-running operations (e.g., "still cloning..." every 30 seconds) via the `_progress_indicator()` background helper in `lib/clone.sh`.
 
 ## Sub-step Progress for Long Operations

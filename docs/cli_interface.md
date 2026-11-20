@@ -36,8 +36,7 @@ The following environment variables are read by the installer when the config fi
 | `LUKS_KEYFILE` | Path to LUKS keyfile on live ISO (at least one of this or `LUKS_PASSPHRASE` required if any partition has `--luks "yes"`; both can be set for passphrase + keyfile fallback) |
 | `ROOT_PASS` | Root password |
 | `USER_PASS` | Regular user password |
-| `END_ACTION_SCRIPT` | Path to post-install script (for `END_ACTION=script`) |
-| `END_ACTION_FUNC` | Function name to call (for `END_ACTION=func`) |
+| `POST_INSTALLATION_SCRIPT` | Path to a bash script run before teardown (`stage_post_install()`); unset: stage skipped |
 
 ## Configuration File Discovery
 
@@ -58,7 +57,7 @@ Configuration values are resolved in this order (highest priority first):
 2. **Config file** — values defined in `configs/*.conf`
 3. **Defaults** — hardcoded defaults in the installer
 
-> **Note:** Environment variables (`LUKS_PASSPHRASE`, `ROOT_PASS`, `USER_PASS`, `END_ACTION_SCRIPT`, `END_ACTION_FUNC`, `LUKS_KEYFILE`) are read only when the config file does not set them — the sourced config file wins, and CLI arguments win over both (they are applied after the config file is sourced).
+> **Note:** Environment variables (`LUKS_PASSPHRASE`, `ROOT_PASS`, `USER_PASS`, `POST_INSTALLATION_SCRIPT`, `LUKS_KEYFILE`) are read only when the config file does not set them — the sourced config file wins, and CLI arguments win over both (they are applied after the config file is sourced).
 
 ## Example Usage
 

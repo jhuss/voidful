@@ -11,7 +11,8 @@ set -euo pipefail
 #   5. Post-Clone Cleanup
 #   6. Chroot Configuration
 #   7. Teardown
-#   8. End-Action
+#   8. Post-Install Script
+#   9. End-Action
 
 VERSION="0.1.0"
 
@@ -116,7 +117,7 @@ parse_args() {
                 shift 2
                 ;;
             --end-action)
-                _CLI_END_ACTION="${2:?--end-action requires an action: shutdown, reboot, script, func}"
+                _CLI_END_ACTION="${2:?--end-action requires an action: shutdown, reboot, none}"
                 END_ACTION="${_CLI_END_ACTION}"
                 shift 2
                 ;;
@@ -160,7 +161,7 @@ Options:
   --config FILE          Path to configuration file
   --target-disk DISK     Target disk device (e.g., /dev/sda)
   --target-dir DIR       Mount point for root partition (default: /mnt)
-  --end-action ACTION    Post-install action: shutdown (default), reboot, script, func, none
+  --end-action ACTION    Post-install action: shutdown (default), reboot, none
   --bootloader LOADER    Bootloader: grub (default) or none
   --dry-run              Validate config and exit without installing
   --test-mode            Generate full operational plan without performing operations
@@ -480,6 +481,40 @@ stage_chroot() {
     log_success "Chroot configuration complete"
 }
 
+# Stage 8: Post-Install Script
+#
+# Runs BEFORE stage_teardown: ${TARGET_DIR} is still mounted, LUKS mappers
+# are open, chroot bind mounts are already unmounted (last step of
+# configure_chroot()). A script that needs the installed system (e.g. copying
+# a GRUB theme to /boot/grub/themes) writes directly to ${TARGET_DIR} or
+# re-enters the chroot itself.
+#
+# POST_INSTALLATION_SCRIPT: optional; path to a bash script executed in a
+#   SUBPROCESS (bash <path> — cannot touch installer state, no installer
+#   functions). Unset: stage is skipped. Missing file: hard error (exit 1).
+#   Non-zero exit from the script propagates under `set -e`.
+#   Relative paths resolve against the installer's CWD (the repo dir, where
+#   the harness cd's before running).
+# TARGET_DIR and BOOTLOADER are passed to the script as inline env vars.
+stage_post_install() {
+    log_info "Stage 8: Post-Install Script"
+
+    if [[ -z "${POST_INSTALLATION_SCRIPT:-}" ]]; then
+        log_info "No post-install script configured — skipping"
+        return 0
+    fi
+
+    if [[ ! -f "${POST_INSTALLATION_SCRIPT}" ]]; then
+        log_error "Post-install script not found: ${POST_INSTALLATION_SCRIPT}"
+        exit 1
+    fi
+
+    log_info "Executing post-install script: ${POST_INSTALLATION_SCRIPT}"
+    TARGET_DIR="${TARGET_DIR}" BOOTLOADER="${BOOTLOADER}" bash "${POST_INSTALLATION_SCRIPT}"
+
+    log_success "Post-install script complete"
+}
+
 # Stage 7: Teardown
 stage_teardown() {
     log_info "Stage 7: Teardown"
@@ -563,7 +598,7 @@ _teardown() {
 
 # Stage 8: End-Action
 stage_end_action() {
-    log_info "Stage 8: End-Action (${END_ACTION})"
+    log_info "Stage 9: End-Action (${END_ACTION})"
 
     case "${END_ACTION}" in
         none)
@@ -582,22 +617,6 @@ stage_end_action() {
             # Foreground (not `&`): same reasoning as shutdown; reboot does not
             # return on success.
             reboot
-            ;;
-        script)
-            if [[ -n "${END_ACTION_SCRIPT:-}" ]]; then
-                log_info "Executing end-action script: ${END_ACTION_SCRIPT}"
-                bash "${END_ACTION_SCRIPT}"
-            else
-                log_warn "END_ACTION=script but no script path configured"
-            fi
-            ;;
-        func)
-            if declare -f "${END_ACTION_FUNC:-}" &>/dev/null; then
-                log_info "Executing end-action function: ${END_ACTION_FUNC}"
-                "${END_ACTION_FUNC}"
-            else
-                log_warn "END_ACTION=func but no function name configured"
-            fi
             ;;
         *)
             log_error "Unknown end-action: ${END_ACTION}"
@@ -693,6 +712,14 @@ run_test_mode() {
     fi
     echo ""
 
+    log_info "Post-install:"
+    if [[ -n "${POST_INSTALLATION_SCRIPT:-}" ]]; then
+        log_info "  script: ${POST_INSTALLATION_SCRIPT}"
+    else
+        log_info "  [none configured]"
+    fi
+    echo ""
+
     log_success "Test mode complete — no operations were performed"
     exit 0
 }
@@ -758,6 +785,7 @@ main() {
     log_info " Target directory: ${TARGET_DIR:-Not set}"
     log_info " Bootloader:       ${BOOTLOADER:-Not set}"
     log_info " End action:       ${END_ACTION:-Not set}"
+    log_info " Post-install script: ${POST_INSTALLATION_SCRIPT:-Not set}"
     log_info " Reinstall mode:   ${REINSTALL}"
     log_info " Dry run:          ${DRY_RUN}"
     log_info "========================================="
@@ -807,6 +835,7 @@ main() {
     CHROOT_BOOTLOADER="${BOOTLOADER:-grub}"
 
     stage_chroot
+    stage_post_install
     stage_teardown
     stage_end_action
 
