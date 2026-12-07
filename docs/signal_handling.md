@@ -45,7 +45,7 @@ With `set -u` (treat unset variables as errors), all variable references inside 
 
 ## Double Unmount Handling
 
-Both the signal path and the Teardown step (step 7 in the pipeline, `stage_teardown`) call `umount` on the same mount points. The `|| true` guards ensure that any double-unmount attempts fail silently.
+Both the signal path and the Teardown step (step 8 in the pipeline, `stage_teardown`) call `umount` on the same mount points. The `|| true` guards ensure that any double-unmount attempts fail silently.
 
 > **Note:** The `stage_end_action()` function does **NOT** call `umount -R`. It only executes the configured post-install action (shutdown, reboot, or none) after the Teardown step has already unmounted the filesystem. See `docs/end_actions.md` for details.
 

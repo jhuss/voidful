@@ -266,9 +266,9 @@ done
 
 ## Phase 4: Teardown
 
-After all chroot configuration is complete (see `docs/user_config.md` and `docs/luks.md`), the installer performs teardown. The teardown steps are defined in `AGENTS.md` (Pipeline Step 6) and include:
+After all chroot configuration is complete (see `docs/user_config.md` and `docs/luks.md`), the installer performs teardown. The teardown steps are defined in `AGENTS.md` (Pipeline Step 8) and include:
 
-- **Flush the installer log to the target**: `cp "${LOG_FILE}" "${TARGET_DIR}/var/log/voidful.log"`. The stage 4 clone only snapshotted the log at clone start, so without this step the log on the installed system ends at "Starting system clone" and the stage 5-6 lines (cleanup, chroot configuration, e.g. the btrfs default subvolume step) are lost when the live system reboots. Guarded by `findmnt` so the interruption path (target never mounted) does not write to a plain host directory.
+- **Flush the installer log to the target**: `cp "${LOG_FILE}" "${TARGET_DIR}/var/log/voidful.log"`. The stage 4 clone only snapshotted the log at clone start, so without this step the log on the installed system ends at "Starting system clone" and the stage 5-7 lines (cleanup, chroot configuration, post-install, e.g. the btrfs default subvolume step) are lost when the live system reboots. Guarded by `findmnt` so the interruption path (target never mounted) does not write to a plain host directory.
 - Swap off the swapfile (`swapoff "${TARGET_DIR}/swapfile"`, the name is hardcoded — there is no `SWAP_FILE` variable) when `SWAP_TYPE="file"` and the swapfile exists — this must happen **before** unmounting, otherwise the swapfile remains active on the mounted filesystem and its backing block device (a LUKS mapper) cannot be closed
 - Unmount nested mount points **deepest-first**: read `/proc/mounts`, keep only the mount points under `${TARGET_DIR}` (i.e. `${TARGET_DIR}/...`), sort them reverse-lexicographically (a nested path is always lexicographically greater than its parent prefix, so children come before parents), then `umount` each; finally unmount `${TARGET_DIR}` itself. (Copy-overwritten files such as `resolv.conf` are **not** removed here — that is done by `_unmount_bind_filesystems()` at the end of the chroot stage.)
 - Close LUKS mapper devices (if any)

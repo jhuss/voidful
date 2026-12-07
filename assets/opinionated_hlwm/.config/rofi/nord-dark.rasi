@@ -1,0 +1,124 @@
+* {
+    nord0:  #2e3440;
+    nord1:  #323946;
+    nord2:  #434c5e;
+    nord3:  #4c566a;
+    nord4:  #d8dee9;
+    nord5:  #d8dee9;
+    nord6:  #d8dee9;
+    nord7:  #81a1c1;
+    nord8:  #81a1c1;
+    nord9:  #81a1c1;
+    nord11: #b84f59;
+
+    background-color: transparent;
+    text-color:       @nord6;
+    font:             "Terminus 12";
+}
+
+window {
+    background-color: @nord0;
+    border:           2px;
+    border-color:     @nord8;
+    border-radius:    0px;
+    width:            520px;
+    padding:          12px;
+}
+
+mainbox {
+    spacing:  10px;
+    children: [ inputbar, message, listview ];
+}
+
+inputbar {
+    background-color: @nord1;
+    border:           1px;
+    border-color:     @nord2;
+    border-radius:    0px;
+    padding:          8px 10px;
+    spacing:          8px;
+    children:         [ prompt, entry ];
+}
+
+prompt {
+    text-color: @nord8;
+    font:       inherit;
+}
+
+entry {
+    placeholder:       "Filter...";
+    placeholder-color: @nord3;
+    text-color:        @nord6;
+}
+
+message {
+    background-color: @nord1;
+    border:           1px;
+    border-color:     @nord2;
+    padding:          6px 10px;
+}
+
+textbox {
+    text-color: @nord4;
+}
+
+listview {
+    lines:        8;
+    columns:      1;
+    fixed-height: false;
+    scrollbar:    false;
+    spacing:      4px;
+}
+
+element {
+    padding:       6px 10px;
+    spacing:       8px;
+    orientation:   horizontal;
+    children:      [ element-icon, element-text ];
+}
+
+element normal.normal,
+element alternate.normal {
+    background-color: transparent;
+    text-color:       @nord4;
+}
+
+element normal.urgent,
+element alternate.urgent {
+    background-color: transparent;
+    text-color:       @nord11;
+}
+
+element normal.active,
+element alternate.active {
+    background-color: transparent;
+    text-color:       @nord7;
+}
+
+element selected.normal {
+    background-color: @nord1;
+    border:           1px;
+    border-color:     @nord8;
+    text-color:       @nord6;
+}
+
+element selected.urgent {
+    background-color: @nord11;
+    text-color:       @nord0;
+}
+
+element selected.active {
+    background-color: @nord2;
+    border:           1px;
+    border-color:     @nord7;
+    text-color:       @nord6;
+}
+
+element-icon {
+    size: 16px;
+}
+
+element-text {
+    vertical-align: 0.5;
+    text-color:     inherit;
+}

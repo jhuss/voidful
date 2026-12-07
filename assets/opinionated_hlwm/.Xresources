@@ -1,0 +1,42 @@
+Xft.dpi: 96
+Xft.antialias: 1
+Xft.hinting: 1
+Xft.hintstyle: hintslight
+Xft.rgba: rgb
+Xft.lcdfilter: lcddefault
+Xcursor.theme: Adwaita
+Xcursor.size: 24
+
+! XScreenSaver 6.x - Terminus theme (palette from eww.scss)
+xscreensaver-auth.dialogTheme: default
+
+xscreensaver-auth.?.Dialog.headingFont:            Terminus bold 14
+xscreensaver-auth.?.Dialog.bodyFont:               Terminus 12
+xscreensaver-auth.?.Dialog.errorFont:              Terminus bold 12
+xscreensaver-auth.?.Dialog.labelFont:              Terminus bold 12
+xscreensaver-auth.?.Dialog.unameFont:              Terminus 12
+xscreensaver-auth.?.Dialog.buttonFont:             Terminus bold 12
+xscreensaver-auth.?.Dialog.dateFont:               Terminus 12
+xscreensaver-auth.?.Dialog.passwdFont:             Terminus 14
+
+xscreensaver-auth.?.Dialog.foreground:             #d8dee9
+xscreensaver-auth.?.Dialog.background:             #2e3440
+xscreensaver-auth.?.Dialog.topShadowColor:         #4c566a
+xscreensaver-auth.?.Dialog.bottomShadowColor:      #2e3440
+xscreensaver-auth.?.Dialog.shadowWidth:            1
+xscreensaver-auth.?.Dialog.borderColor:            #81a1c1
+xscreensaver-auth.?.Dialog.borderWidth:            1
+xscreensaver-auth.?.Dialog.internalPadding:        20
+
+xscreensaver-auth.?.Dialog.button.foreground:      #d8dee9
+xscreensaver-auth.?.Dialog.button.background:      #434c5e
+xscreensaver-auth.?.Dialog.text.foreground:        #d8dee9
+xscreensaver-auth.?.Dialog.text.background:        #434c5e
+xscreensaver-auth.?.Dialog.logo.background:        #2e3440
+
+xscreensaver-auth.?.Dialog.thermometer.foreground: #81a1c1
+xscreensaver-auth.?.Dialog.thermometer.background: #434c5e
+xscreensaver-auth.?.Dialog.thermometer.width:      6
+
+xscreensaver-auth.?.Dialog.asterisks:              True
+xscreensaver-auth.?.Dialog.uname:                  True

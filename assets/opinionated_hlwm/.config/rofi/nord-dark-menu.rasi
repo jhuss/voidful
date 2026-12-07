@@ -1,0 +1,15 @@
+@import "nord-dark.rasi"
+
+window {
+    width:   240px;
+    padding: 8px;
+}
+
+mainbox {
+    spacing:  4px;
+    children: [ listview ];
+}
+
+listview {
+    lines: 6;
+}

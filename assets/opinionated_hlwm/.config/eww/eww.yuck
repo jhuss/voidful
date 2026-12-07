@@ -1,0 +1,160 @@
+(deflisten workspaces :initial "[]" `~/.config/eww/scripts/workspaces.sh`)
+(deflisten windows    :initial "[]" `~/.config/eww/scripts/windows.sh`)
+(defpoll hover-win :interval "100ms" `cat ~/.cache/eww/hover-win 2>/dev/null || :`)
+
+(defpoll datetime :interval "5s" `date '+%a %d %b %H:%M'`)
+
+(defpoll hover-tag :interval "100ms" `cat ~/.cache/eww/hover-tag 2>/dev/null || :`)
+
+(defwidget tags-widget [tags]
+  (box :class "tags ${hover-tag}" :orientation "horizontal" :space-evenly false :spacing 0
+    (for tag in tags
+      (eventbox :onclick "herbstclient use ${tag.name}"
+                :onhover "echo ${tag.name} > ~/.cache/eww/hover-tag"
+                :onhoverlost "[ $(cat ~/.cache/eww/hover-tag 2>/dev/null) = ${tag.name} ] && : > ~/.cache/eww/hover-tag"
+        (box :class "tag ${tag.state} ${hover-tag == tag.name ? 'hovered' : ''}"
+          (label :text "${tag.name}"))))))
+
+(defwidget windows-widget [wins]
+  ;; The winlist box class references hover-win to force registration of that
+  ;; defpoll: eww 0.5.0 only starts the script variables referenced from scopes
+  ;; that exist when the window is opened, and the `for` child scopes (where the
+  ;; `hovered` win-item class uses hover-win) are created at runtime — without
+  ;; this top-level reference the hover-win poll never starts and the
+  ;; .win-item.hovered class is never applied.
+  (box :class "winlist ${hover-win}" :orientation "horizontal" :space-evenly true :spacing 2 :hexpand true
+    (for win in wins
+      (eventbox :valign "fill" :hexpand true
+        :onclick "$HOME/.config/herbstluftwm/scripts/win-toggle.sh ${win.id}"
+        :onrightclick "$HOME/.config/rofi/scripts/win-menu.sh ${win.id}"
+        :onhover "echo ${win.id} > ~/.cache/eww/hover-win"
+        :onhoverlost "[ $(cat ~/.cache/eww/hover-win 2>/dev/null) = ${win.id} ] && : > ~/.cache/eww/hover-win"
+        (box :class "win-item ${win.focused ? 'focused' : ''} ${win.minimized ? 'minimized' : ''} ${hover-win == win.id && !win.focused ? 'hovered' : ''}"
+             :valign "fill"
+             :spacing 6
+             :space-evenly false
+          (image :path "${win.icon}"
+                 :image-width 16
+                 :image-height 16
+                 :visible {win.icon != ""})
+          (label :xalign 0 :ellipsize "end" :hexpand true :text "${win.name}")
+        )
+      )
+    )
+  )
+)
+
+(defpoll notif_count :interval "2s"
+  `dunstctl count history 2>/dev/null | tr -dc '0-9' | head -c 4`)
+
+(defwidget notifications []
+  (eventbox
+    :visible {notif_count != "0" && notif_count != ""}
+    :tooltip "${notif_count} notification(s) in history"
+    :onclick "$HOME/.config/rofi/scripts/dunst-history.sh &"
+    (box
+      :class "notif-box"
+      :space-evenly false
+      (label :class "notif-icon" :text "")
+      (label :class "notif-count" :text notif_count))))
+
+(defpoll sink_name :interval "2s"
+  :initial ""
+  `wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | awk -F'"' '
+    /node\.description/ { desc=$2 }
+    /node\.name/ { if ($2 ~ /auto_null/) dummy=1 }
+    END { if (!dummy && desc != "") print desc }
+  '`)
+
+(defpoll source_name :interval "2s"
+  :initial ""
+  `wpctl inspect @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | awk -F'"' '
+    /node\.description/ { desc=$2 }
+    /node\.name/ { if ($2 ~ /auto_null/) dummy=1 }
+    END { if (!dummy && desc != "") print desc }
+  '`)
+
+(defpoll vol_muted :interval "1s"
+  :initial "no"
+  `wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null | awk '{print ($3 == "[MUTED]") ? "yes" : "no"}'`)
+
+(defpoll vol_level :interval "1s"
+  :initial "50"
+  `wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null | awk '{print int($2 * 100 + 0.5)}'`)
+
+(defpoll mic_muted :interval "1s"
+  :initial "no"
+  `wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | awk '{print ($3 == "[MUTED]") ? "yes" : "no"}'`)
+
+(defpoll mic_vol :interval "1s"
+  :initial "100%"
+  `wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | awk '{print int($2 * 100 + 0.5) "%"}'`)
+
+(defwidget volume []
+  (eventbox :visible {sink_name != ""}
+            :tooltip "${sink_name}"
+            :onclick "$HOME/.config/herbstluftwm/scripts/volume.sh mute"
+            :onrightclick "$HOME/.config/rofi/scripts/audio-sink.sh &"
+            :onscroll "if [ '{}' = 'up' ]; then $HOME/.config/herbstluftwm/scripts/volume.sh up 2; else $HOME/.config/herbstluftwm/scripts/volume.sh down 2; fi"
+    (box :class "vol-box ${vol_muted == 'yes' ? 'muted' : 'active'}"
+         :space-evenly false
+      (label :text "${vol_muted == 'yes' ? '󰖁' : (vol_level < 35 ? '󰕿' : (vol_level < 70 ? '󰖀' : '󰕾'))} ${vol_level}%"))))
+
+(defwidget mic []
+  (eventbox :visible {source_name != ""}
+            :tooltip "${source_name}"
+            :onclick "$HOME/.config/herbstluftwm/scripts/volume.sh mic-mute"
+            :onrightclick "kitty --class floating-mixer -e pulsemixer &"
+    (box :class "mic-box ${mic_muted == 'yes' ? 'muted' : 'active'}"
+         :space-evenly false
+      (label :text "${mic_muted == 'yes' ? '󰍭' : '󰍬'}"))))
+
+(defwidget cal []
+  (box :class "cal-box calpopup" :orientation "v"
+    (calendar :class "cal"
+              :show-heading true
+              :show-day-names true
+              :show-week-numbers false)))
+
+(defwindow calendar-popup
+  :monitor 0
+  :geometry (geometry :x "-12px"
+                      :y "24px"
+                      :width "280px"
+                      :anchor "top right")
+  :wm-ignore true
+  (cal))
+
+(defwidget clock-widget []
+  (eventbox :onclick "eww open --toggle calendar-popup"
+    (box :class "clock-box"
+      (label :text datetime))))
+
+(defwidget session-control []
+  (eventbox :visible true
+            :tooltip "Exit"
+            :onclick "$HOME/.config/rofi/scripts/power-menu.sh"
+    (box :class "exit-box"
+      (image :icon "application-exit-symbolic"
+             :icon-size "small-toolbar"))))
+
+(defwidget bar-layout []
+  (box :class "bar" :orientation "horizontal" :space-evenly false :spacing 4
+    (tags-widget :tags workspaces)
+    (windows-widget :wins windows)
+    (box :class "right-box" :orientation "horizontal" :space-evenly false :spacing 4 :halign "end"
+      (systray :spacing 2 :icon-size 16 :prepend-new true)
+      (notifications)
+      (volume)
+      (mic)
+      (clock-widget)
+      (session-control))))
+
+(defwindow bar [mon show_tray]
+  :monitor mon
+  :geometry (geometry :x "0%" :y "0%" :width "100%" :height "24px" :anchor "top center")
+  :stacking "fg"
+  :reserve (struts :distance "24px" :side "top")
+  :windowtype "dock"
+  :wm-ignore false
+  (bar-layout))

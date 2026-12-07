@@ -7,7 +7,7 @@ Comprehensive domain terminology for the Voidful Void Linux installer project.
 ## 1. Installation Pipeline
 
 ### Pipeline
-The sequential 7-stage workflow that performs a complete Void Linux installation. Each stage delegates to a dedicated module.
+The sequential **9-stage** workflow that performs a complete Void Linux installation. Each stage delegates to a dedicated module.
 
 | Stage | Name | Module | Description |
 |-------|------|--------|-------------|
@@ -15,10 +15,11 @@ The sequential 7-stage workflow that performs a complete Void Linux installation
 | 2 | Configuration Loading | `install.sh` | Source config, execute `define_partition()`, run `validate_config()` |
 | 3 | Partition & Format | `lib/partitioning.sh` | GPT (UEFI) / MBR-DOS (BIOS) table via `sfdisk`, format filesystems, setup LUKS, mount |
 | 4 | System Clone | `lib/clone.sh` | Copy live rootfs via `tar --one-file-system` |
-| 5a | Post-Clone Cleanup | `lib/cleanup.sh` | Remove live files, live user, unnecessary packages |
-| 5b | Chroot Configuration | `lib/chroot_tasks.sh` | 20-step system configuration inside chroot |
-| 6 | Teardown | `install.sh` | Unmount filesystems, close LUKS mappers, sync |
-| 7 | End-Action | `install.sh` | Execute configured post-install action |
+| 5 | Post-Clone Cleanup | `lib/cleanup.sh` | Remove live files, live user, unnecessary packages |
+| 6 | Chroot Configuration | `lib/chroot_tasks.sh` | 20-step system configuration inside chroot |
+| 7 | Post-Install | `install.sh` → `post_install/` | Execute `POST_INSTALLATION_SCRIPT` (subprocess) before teardown |
+| 8 | Teardown | `install.sh` | Unmount filesystems, close LUKS mappers, sync |
+| 9 | End-Action | `install.sh` | Execute configured post-install action |
 
 ### Dry-Run Mode
 A validation-only execution path (`--dry-run` flag) that loads and validates configuration without performing any disk operations.
@@ -226,7 +227,7 @@ XBPS configuration copied from `/etc/xbps.d` to `${TARGET_DIR}/etc/xbps.d` befor
 ## 8. Cleanup & Teardown
 
 ### Teardown
-The pipeline stage (step 6) that reverses all mount operations: unmounts `${TARGET_DIR}` recursively, closes LUKS mapper devices, and syncs filesystem buffers.
+The pipeline stage (step 8) that reverses all mount operations: unmounts `${TARGET_DIR}` recursively, closes LUKS mapper devices, and syncs filesystem buffers.
 
 ### Unmount Order
 Reverse of mount order: dependent subvolumes first, then root, then EFI. Performed via `umount -R "${TARGET_DIR}"`.
@@ -252,7 +253,16 @@ The configurable post-install power behavior after teardown completes. Set via `
 Optional variable: path to a bash script executed in a subprocess by `stage_post_install()` before `stage_teardown()` (target still mounted, LUKS mappers open). Unset: the stage is skipped; missing file: hard error (exit 1); a non-zero exit propagates under `set -e`.
 
 ### Post-Install Standalone Runner
-`post_install.sh`: standalone entrypoint running the self-contained `post_install/` task suite on the installed booted system (`ROOT_DIR=/`, no chroot). Installer-context counterpart is `post_install/index.sh` (stage 8).
+`post_install.sh`: standalone entrypoint running the self-contained `post_install/` task suite on the installed booted system (`ROOT_DIR=/`, no chroot). Installer-context counterpart is `post_install/index.sh` (stage 7).
+
+### pi_run
+`pi_run()` (in `post_install/common.sh`): the only indirection layer between chroot and direct execution in post-install task scripts. In installer mode it runs the given command via `chroot "$ROOT_DIR" …`; in standalone mode it runs it directly on the booted system. Task scripts never call `chroot` themselves.
+
+### ROOT_DIR
+Environment variable set by the post-install orchestrators: the mounted target directory (`${TARGET_DIR}`) in installer mode, `/` on the booted system in standalone mode.
+
+### POST_INSTALL_MODE
+Environment variable set by the post-install orchestrators: `installer` or `standalone`; selects `pi_run()` behavior.
 
 ---
 
@@ -288,7 +298,7 @@ The minimum severity for terminal output: `error` (0), `warn` (1), `info` (2, de
 | `log_success` | `[OK]` | stdout (green on TTY) |
 
 ### Step Progress
-Major installation stages announced via `log_info "Stage N: …"` (e.g. `Stage 3: Partition & Format`), one per pipeline stage (stages 1–8).
+Major installation stages announced via `log_info "Stage N: …"` (e.g. `Stage 3: Partition & Format`), one per pipeline stage (stages 1–9).
 
 ### Sub-step Progress
 Periodic status messages during long-running operations (e.g., "Still cloning..."). Indented with 2 spaces, shown every 30 seconds via a background process.

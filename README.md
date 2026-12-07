@@ -14,8 +14,9 @@ voidful uses a **system clone** approach (similar to `void-installer --source=lo
 4. **System clone** — copy the entire live rootfs to the target disk with `tar --one-file-system --xattrs` (extract restores xattrs via `--xattrs-include='*'`).
 5. **Post-clone cleanup** — remove live-environment files, the live user account, and unnecessary packages.
 6. **Chroot configuration** — 20-step sequence: hostname, locale, keymap, timezone, issue, passwords, user + sudo, runit services, network, LUKS keyfile + crypttab, initramfs rebuild (dracut), GRUB installation, swap file, btrfs default subvolume, fstab generation.
-7. **Teardown** — unmount filesystems, close LUKS mappers, sync.
-8. **End-action** — `shutdown`, `reboot`, `script`, `func`, or `none`.
+7. **Post-install script** — run `POST_INSTALLATION_SCRIPT` (example configs point it at `post_install/index.sh`, which runs the `grub_theme` + `update_os` tasks in the chroot) before teardown, while the target is still mounted and LUKS mappers are open; skipped when unset.
+8. **Teardown** — unmount filesystems, close LUKS mappers, sync.
+9. **End-action** — `shutdown` (default), `reboot`, or `none`.
 
 No network access is needed at any point: the installed system is the live ISO's own rootfs — no packages are ever downloaded (the ISO only carries repodata metadata, which is never used for installation), and cleanup only *removes* unnecessary live-environment packages.
 
@@ -86,7 +87,7 @@ In this order:
 |---|---|---|
 | `TARGET_DISK` | — | Target disk (e.g., `/dev/sda`) |
 | `TARGET_DIR` | `/mnt` | Mount point for the root partition |
-| `END_ACTION` | `shutdown` | `shutdown`, `reboot`, `script`, `func`, `none` |
+| `END_ACTION` | `shutdown` | `shutdown` (default), `reboot`, or `none` |
 | `BOOTLOADER` | `grub` | `grub` or `none` |
 | `SWAP_TYPE` | — | `partition`, `file`, or `none` |
 | `SWAP_SIZE` | — | Absolute size, e.g. `4G` (no `+` prefix, no `T` suffix) |
@@ -194,10 +195,10 @@ are open. Migration from the removed modes: `END_ACTION="script"` +
 `POST_INSTALLATION_SCRIPT=<path>`. Old `script`/`func` values now fail with
 exit code `9` (unknown value). See `docs/end_actions.md`.
 The repo includes `post_install/index.sh` (post-install task index, which runs
-`post_install/install_grub_theme.sh`) and `assets/grub_theme/`; the example
-configs set `POST_INSTALLATION_SCRIPT="post_install/index.sh"` to install the
-`void` GRUB theme by default.
-Standalone (installed, booted system): `sudo ./post_install.sh` — see `docs/post_install.md`.
+the `grub_theme` + `update_os` tasks in the chroot) and `assets/grub_theme/`;
+the example configs set `POST_INSTALLATION_SCRIPT="post_install/index.sh"` to
+install the `void` GRUB theme by default.
+Standalone (installed, booted system): `sudo ./post_install.sh <task>…` (at least one task required) — see `docs/post_install.md`.
 
 ## Exit codes
 
@@ -228,7 +229,8 @@ lib/
   clone.sh            tar-based rootfs clone
   cleanup.sh          Post-clone package/file removal
   chroot_tasks.sh     Chroot configuration (20 steps)
-post_install/       Post-install task scripts (index.sh, run by stage 8)
+post_install.sh     Standalone post-install runner (installed system)
+post_install/       Post-install task scripts (index.sh, common.sh, task scripts; run by stage 7)
 assets/grub_theme/  GRUB theme content (Catppuccin-based, installed as 'void')
 configs/              Example configuration files
 docs/                 Module documentation + GLOSSARY
@@ -240,6 +242,7 @@ tests/                QEMU boot harness + installed-system verification
 - `docs/configuration.md` — full configuration reference
 - `docs/cli_interface.md` — CLI specification
 - `docs/partitioning.md`, `docs/luks.md`, `docs/clone_mode.md`, `docs/user_config.md` — module internals
+- `docs/post_install.md` — post-install task suite (installer stage 7 + standalone runner)
 - `docs/end_actions.md`, `docs/exit_codes.md`, `docs/signal_handling.md`, `docs/progress.md`
 - `docs/limitations.md` — known limitations
 - `docs/e2e_boot_test.md` — testing

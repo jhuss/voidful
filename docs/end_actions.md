@@ -32,8 +32,12 @@ END_ACTION="shutdown"   # power action still applies afterwards
 ```
 
 The repo includes `post_install/index.sh` (an index that runs
-`post_install/install_grub_theme.sh`) and `assets/grub_theme/`; the example
-configs point `POST_INSTALLATION_SCRIPT` at the index.
+`post_install/grub_theme.sh` + `post_install/update_os.sh` — the
+`update_os` step is non-fatal: the offline clone normally has no
+updated repository index) and `assets/grub_theme/`; the example
+configs point `POST_INSTALLATION_SCRIPT` at the index, so the `void`
+GRUB theme is installed by default. See `docs/post_install.md` for the
+task suite.
 The standalone runner for the same task suite on the installed system is
 `./post_install.sh` (docs/post_install.md).
 
@@ -50,7 +54,7 @@ environment variables are no longer read.
 
 ## Implementation Pattern
 
-The `stage_end_action()` function executes the configured post-install action based on `END_ACTION`. Unmounting and syncing are handled by the Teardown step (step 7 in the pipeline) before `stage_end_action()` is called. The `stage_post_install()` stage runs between `stage_chroot()` and `stage_teardown()` and is skipped when `POST_INSTALLATION_SCRIPT` is unset.
+The `stage_end_action()` function executes the configured post-install action based on `END_ACTION`. Unmounting and syncing are handled by the Teardown step (step 8 in the pipeline) before `stage_end_action()` is called. The `stage_post_install()` stage runs between `stage_chroot()` and `stage_teardown()` and is skipped when `POST_INSTALLATION_SCRIPT` is unset.
 
 ### Safety Notes
 
@@ -62,4 +66,4 @@ The `stage_end_action()` function executes the configured post-install action ba
 
 ### Double Unmount Handling
 
-The signal handler (`trap_cleanup`) calls `umount -R "${TARGET_DIR}"` on interruption. The Teardown step (step 7) also calls `umount -R` on normal completion. The `|| true` guard ensures that if `trap_cleanup` has already unmounted, the Teardown step will fail silently. `stage_end_action()` does **NOT** call unmount — it only executes the configured action. See `docs/signal_handling.md` for more details.
+The signal handler (`trap_cleanup`) calls `umount -R "${TARGET_DIR}"` on interruption. The Teardown step (step 8) also calls `umount -R` on normal completion. The `|| true` guard ensures that if `trap_cleanup` has already unmounted, the Teardown step will fail silently. `stage_end_action()` does **NOT** call unmount — it only executes the configured action. See `docs/signal_handling.md` for more details.

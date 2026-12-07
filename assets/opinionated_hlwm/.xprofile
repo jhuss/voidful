@@ -1,0 +1,45 @@
+# At the beginning of ~/.xprofile
+[ -n "$XPROFILE_LOADED" ] && return
+export XPROFILE_LOADED=1
+
+export XDG_SESSION_TYPE="x11"
+export XDG_CURRENT_DESKTOP="herbstluftwm"
+
+# keyboard use
+export GTK_IM_MODULE=fcitx
+export QT_IM_MODULE=fcitx
+export XMODIFIERS=@im=fcitx
+export SDL_IM_MODULE=fcitx
+export GLFW_IM_MODULE=ibus
+
+# avoid unnecessary probing
+export GDK_BACKEND="x11"
+export SDL_VIDEODRIVER="x11"
+export WINIT_UNIX_BACKEND="x11"
+export ELECTRON_OZONE_PLATFORM_HINT="x11"
+
+# Unified cursor size and theme across X11, GTK and Qt
+export XCURSOR_THEME="Adwaita"
+export XCURSOR_SIZE="24"
+
+# Theme for Qt5/Qt6 applications (requires installing qt5ct and/or qt6ct)
+export QT_QPA_PLATFORM="xcb"
+export QT_QPA_PLATFORMTHEME="qt5ct"
+
+# Disable unnecessary GTK accessibility (avoids terminal warnings and D-Bus delays)
+export NO_AT_BRIDGE=1
+
+# Opening GTK file dialogs using xdg-desktop-portal
+export GTK_USE_PORTAL=1
+
+# Integer scaling in GTK/Qt (useful on HiDPI / 4K monitors; leave at 1 for 1080p/1440p)
+export GDK_SCALE=1
+export GDK_DPI_SCALE=1
+export QT_AUTO_SCREEN_SCALE_FACTOR=0
+
+# Required for Java windows in tiling WMs
+export _JAVA_AWT_WM_NONREPARENTING=1
+
+# Font smoothing in Java applications
+export _JAVA_OPTIONS="-Dawt.useSystemAAFontSettings=on -Dswing.aatext=true"
+

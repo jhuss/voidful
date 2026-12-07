@@ -1,0 +1,220 @@
+$nord0:  #2e3440; // Main background
+$nord1:  #323946; // Elevated surfaces
+$nord2:  #434c5e; // Hover / selection
+$nord3:  #4c566a; // Borders / muted text
+$nord4:  #d8dee9; // Secondary text
+$nord6:  #d8dee9; // Primary text
+$nord8:  #81a1c1; // Primary accent
+$nord9:  #81a1c1; // Secondary accent
+$nord11: #b84f59; // Alert / Power off
+$nord13: #c3674a; // Warning
+
+// CSS facts verified on the VM (eww 0.5.0 + GTK3, 2026-12-03):
+// - The gsettings gtk-theme is 'Nordic' but no such theme directory exists
+//   anywhere on the system, so GTK falls back to Adwaita (dark). No installed
+//   theme (Adwaita, Squared-nord) contains a bare `box` rule, so NO theme
+//   rule can paint a box background here.
+// - `!important` is NOT supported by GTK's CSS parser: it aborts the entire
+//   stylesheet with "Junk at end of value". Never use it.
+// - `max-width` is NOT supported either: the parser aborts with "'max-width' is
+//   not a valid property name" (verified with a bare .css file, i.e. the
+//   rejection is GTK's, not the scss compiler's). Size caps therefore come
+//   from the label's `:limit-width` (a char count), not CSS.
+// - `box.winlist` is homogeneous (`:space-evenly true`): the window buttons
+//   share the box's own width equally (no width cap; long titles ellipsize
+//   under a small share). The bar box is NOT homogeneous, and in eww 0.5.0
+//   (GTK3) a non-homogeneous box packs its children at natural width (every
+//   child enters via `gtk_container.add` -> `pack_start(FALSE, FALSE, 0)`;
+//   only `centerbox` packs start/end with expand=TRUE), so the winlist box
+//   sits at its natural width right after the tags and the rest of the bar
+//   stays dark ($nord0 shows through). The right cluster is pinned to the
+//   right edge via `:hexpand true` + `:halign "end"` on the right-box (a
+//   non-expanding child gets its natural-width allocation, so `:halign` is
+//   inert without `:hexpand`).
+//
+// CRITICAL — a single unparseable declaration drops the ENTIRE stylesheet:
+// this GTK 3.24.52 build aborts the whole load on any non-deprecation parse
+// error (propagate_error in gtkcssprovider.c only skips deprecations;
+// load_internal ends with `if (*error) { gtk_css_provider_reset(css_provider);
+// return FALSE; }`). The gtk-rs load_from_data call then returns Err and
+// eww 0.5.0's load_css (app.rs -> server.rs:99-103) only LOGS the error
+// and keeps going with an EMPTY provider, so the bar silently runs
+// unstyled. After ANY edit to this file: run `eww reload` and check `eww
+// logs` / the terminal — it must NOT print 'CSS error:', 'The all property
+// can only be set to initial, inherit or unset', 'is not a valid property
+// name' or 'Unknown pseudo-class selector'.
+//
+// Fatal in this build (each one silently kills the whole sheet):
+// - any `all:` declaration: parse_all (gtkcssshorthandpropertyimpl.c) is a
+//   stub that ALWAYS fails, even for `all: unset` — do NOT add
+//   `all: unset` "reset" groups;
+// - unknown property names: `justify`/`align`/`gap` do NOT exist in GTK3
+//   CSS — GtkBox registers no style properties; layout goes to yuck
+//   :spacing/:space-evenly/:hexpand/:halign;
+// - unknown state pseudo-classes: `:indeterminate` is a GTK4 state. GTK3
+//   states: :checked :inactive :normal :selected :focused :active :backdrop
+//   :hover/:prelight :pressed :visited :focus :needs-attention :inconsistent.
+//
+// Verified working in this build: `transition` (150ms label color and
+// background fade), `rgba(...)` colors, `:focused`/`:selected` states,
+// class selectors, `&` nesting. NOTE: the `:hover`/`:prelight` state
+// NEVER fires on any widget in this build (eww 0.5.0 + GTK 3.24.52,
+// X11) — verified 2026-12-07 with an isolated CSS-only test config
+// (clean sheet, no handlers/polls/variables: neither `box:hover` nor
+// `eventbox:hover` rendered while the sheet's base rules rendered fine,
+// so the sheet was alive and only `:hover` was dead). All hover styling
+// therefore goes through the variable-driven `*hovered` class mechanism.
+
+// Base: the window and bar box carry the dark background, so the parts
+// without explicit rules (bar padding, calendar window) are not left to the
+// Adwaita theme's `window` rule.
+window { background: $nord1; }
+
+box.bar { background: $nord0; padding: 0; }
+
+box.bar .tag { padding: 0 6px; background: transparent; color: $nord4; }
+
+// Hover: variable-driven (primary). Each tag's eventbox :onhover /
+// :onhoverlost runs `eww update hover-tag=<name>`, and the tag box carries
+// the `hovered` class while hovered — the variable -> rebuild -> class
+// mechanism, which renders in this build (same as the focused pill below).
+// Specificity (0,2,1) ties base `box.bar .tag`, later in source wins; the
+// focused rule below ((0,3,1)) beats it, so a focused tag stays $nord8.
+box.tag.hovered {
+  background: $nord2;
+  color: $nord6;
+}
+
+// Secondary: state-driven :hover (kept as a fallback for other builds).
+// The eventbox wrapper sets GTK's PRELIGHT on enter-notify and clears it
+// on leave-notify (eww 0.5.0 source, build_gtk_event_box), but in this
+// build the :hover pseudo-class never fires on ANY widget: verified
+// 2026-12-07 with an isolated CSS-only config (clean sheet, no
+// handlers/polls/variables: neither `box:hover` nor `eventbox:hover`
+// rendered while the sheet's base rules rendered fine). See the header
+// note above.
+box.bar eventbox:hover > box.tag {
+  background: $nord2;
+  color: $nord6;
+}
+
+// Focused beats hover: the :hover rule above has higher specificity
+// ((0,3,3) vs (0,3,1) for .tag.focused), so the explicit override below
+// (specificity (0,4,3), later in source) keeps a focused tag $nord8 even
+// while hovered.
+box.bar .tag.focused {
+  background: $nord8;
+  color: $nord0;
+}
+box.bar eventbox:hover > box.tag.focused {
+  background: $nord8;
+  color: $nord0;
+}
+
+/* Winlist item = eventbox (click wrapper, transparent) > box.win-item (bg + title)
+ * > label. The class + background live on the inner box, exactly like the tags'
+ * box.tag; the eventbox carries only the click handlers. (An eventbox carrying
+ * the class did not match the focused rule, so the class moved onto the box.) */
+box.bar .win-item { padding: 0 8px; background: $nord0; color: $nord6; }
+// Hover over a NON-focused item: variable-driven (the ONLY mechanism
+// that renders in this build — see the `:hover` note in the header; the
+// eventbox:hover rule below is a fallback for other builds). The eventbox
+// :onhover/:onhoverlost write the win id to ~/.cache/eww/hover-win, the
+// `hover-win` defpoll picks it up, and the box carries `hovered` only
+// while hovered and non-focused (eww.yuck windows-widget). Slightly
+// lighter than the $nord0 base: $nord1. `hovered` and `focused` tie at
+// (0,3,1); `focused` is later in source (and the yuck class is only
+// added for non-focused items), so the active window keeps $nord8.
+box.bar .win-item.hovered { background: $nord1; color: $nord6; }
+box.bar eventbox:hover > box.win-item { background: $nord1; color: $nord6; }
+box.bar .win-item.focused { background: $nord8; color: $nord0; }
+box.bar .win-item.focused:hover { background: $nord8; color: $nord0; }
+box.bar .win-item.minimized { color: rgba(216, 222, 233, 0.5); }
+
+box.bar .notif-box {
+  padding: 0 4px;
+  margin: 0;
+  background-color: transparent;
+  color: $nord8;
+
+  .notif-icon {
+    font-size: 9px;
+    padding: 0;
+    margin: 0 6px 0 0;
+  }
+
+  .notif-count {
+    font-size: 12px;
+    padding: 0;
+    margin: 0;
+  }
+}
+
+box.bar .vol-box,
+box.bar .mic-box {
+  padding: 0 4px;
+  border-radius: 0;
+  background-color: transparent;
+  color: $nord4;
+  transition: color 150ms ease, background-color 150ms ease;
+
+  &.active {
+    color: $nord8;
+  }
+
+  &.muted {
+    color: $nord11;
+  }
+}
+
+box.bar .clock-box {
+  padding: 0 4px;
+  border-radius: 0;
+  background-color: transparent;
+  color: $nord4;
+}
+
+box.calpopup.cal-box {
+  background-color: $nord0;
+  border: 1px solid $nord3;
+  border-radius: 0;
+  padding: 8px;
+
+  calendar.cal {
+    background-color: transparent;
+    color: $nord6;
+    padding: 4px;
+
+    &.header {
+      color: $nord8;
+      font-weight: bold;
+    }
+
+    &.button {
+      background-color: transparent;
+      color: $nord9;
+
+      &:hover {
+        background-color: transparent;
+        color: $nord6;
+      }
+    }
+
+    &.highlight {
+      color: $nord4;
+    }
+
+    &:selected {
+      background-color: #81a1c1;
+      color: $nord6;
+      border-radius: 0;
+    }
+  }
+}
+
+box.bar .exit-box {
+  padding: 2px 4px;
+  border-radius: 0;
+  background-color: transparent;
+  color: $nord8;
+}

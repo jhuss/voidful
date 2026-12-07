@@ -75,7 +75,7 @@ Void Linux uses **runit** as its init system. **systemd is NOT available and MUS
 │   ├── cleanup.sh             # Post-clone package removal and system cleanup
 │   └── chroot_tasks.sh        # Post-install chroot configuration (hostname, locale, users, bootloader)
 ├── post_install.sh          # Standalone post-install runner (installed system)
-├── post_install/              # Post-install task scripts (index.sh, common.sh, task scripts; run by stage 8)
+├── post_install/              # Post-install task scripts (index.sh, common.sh, task scripts; run by stage 7)
 ├── assets/
 │   └── grub_theme/            # GRUB theme content (Catppuccin-based, installed as 'void')
 ├── configs/
@@ -90,6 +90,7 @@ Void Linux uses **runit** as its init system. **systemd is NOT available and MUS
 │   ├── configuration.md       # Configuration pattern, validation rules, examples
 │   ├── e2e_boot_test.md       # QEMU/libvirt end-to-end boot test harness
 │   ├── end_actions.md         # End-action hooks specification and implementation
+│   ├── post_install.md        # Post-install task suite (installer stage 7 + standalone runner)
 │   ├── luks.md                # LUKS implementation details, cryptsetup flow, initramfs
 │   ├── partitioning.md        # Partitioning strategies, layouts, filesystem mounting
 │   ├── user_config.md         # User and system configuration inside chroot, bootloader
@@ -105,7 +106,9 @@ Void Linux uses **runit** as its init system. **systemd is NOT available and MUS
 │   └── agents/                # Agent skill conventions (domain.md, issue-tracker.md)
 └── tests/
     ├── syntax_check.sh        # Shellcheck and static analysis wrapper
+    ├── vm.sh                  # Shared VM helpers (console wiring, guest IP detection, teardown)
     ├── qemu_boot_test.sh      # End-to-end QEMU/libvirt boot test harness
+    ├── qemu_suspend_hibernate_test.sh # S3/S4 (suspend/hibernate) E2E test on the installed VM
     └── verify_installed_system.sh # Post-install system verification checklist
 ```
 
@@ -165,15 +168,15 @@ The installer executes the following stages sequentially. Each step delegates to
 2. **Configuration Loading**: Source config files, execute `define_partition()` calls, and run `validate_config()` with cross-validation rules. See `docs/configuration.md`.
 3. **Partition & Format**: Generate GPT partition table via `sfdisk`, format filesystems, setup LUKS encryption, configure swap, and mount target filesystems. Boot-mode-reconciliation (`_reconcile_partitions_for_boot_mode`) drops firmware-incompatible partitions (e.g. `/boot/efi` on BIOS) before layout generation. See `docs/partitioning.md` and `docs/hardware.md#boot-mode-partition-reconciliation`.
 4. **System Clone**: Clone the live system rootfs to the target disk. Shows step progress and sub-step feedback during the operation. See `docs/clone_mode.md` and `docs/progress.md`.
-5. **Post-Clone Operations** (all on mounted `${TARGET_DIR}`):
-   - **5a. Cleanup**: Remove live environment files, remove live user account, and remove unnecessary packages. See `docs/clone_mode.md`.
-   - **5b. Chroot Configuration**: Mount bind filesystems, then execute the 20-step sequence: hostname/locale/keymap/timezone, passwords, user creation, sudo, network, services, LUKS keyfile + crypttab, initramfs rebuild, bootloader, swap file, btrfs default subvolume, and fstab generation. See `docs/user_config.md`.
-6. **Teardown**: Unmount filesystems, close LUKS mapper devices, and sync. See `docs/clone_mode.md`.
-7. **End-Action**: Execute the configured post-install action (shutdown, reboot, script, or func). Note: Teardown (step 6) handles all unmounting and syncing before this step runs. See `docs/end_actions.md`.
+5. **Post-Clone Cleanup**: Remove live environment files, remove live user account, and remove unnecessary packages. See `docs/clone_mode.md`.
+6. **Chroot Configuration**: Mount bind filesystems, then execute the 20-step sequence: hostname/locale/keymap/timezone, passwords, user creation, sudo, network, services, LUKS keyfile + crypttab, initramfs rebuild, bootloader, swap file, btrfs default subvolume, and fstab generation. See `docs/user_config.md`.
+7. **Post-Install Script**: Execute `POST_INSTALLATION_SCRIPT` (example configs point it at `post_install/index.sh`) in a subprocess before Teardown, while the target is still mounted and LUKS mappers are open; skipped when unset. See `docs/post_install.md` and `docs/end_actions.md`.
+8. **Teardown**: Unmount filesystems, close LUKS mapper devices, and sync. See `docs/clone_mode.md`.
+9. **End-Action**: Execute the configured post-install action (shutdown, reboot, or none). Note: Teardown (step 8) handles all unmounting and syncing before this step runs. See `docs/end_actions.md`.
 
 ## Testing: QEMU Boot Harness (`tests/qemu_boot_test.sh`)
 
-The only way to validate end-to-end behavior is a full VM boot + install in QEMU via libvirt. Do **not** hand-edit disks or run raw `virsh` teardown commands against the test VM — see the safety rules below.
+The only way to validate end-to-end behavior is a full VM boot + install in QEMU via libvirt. Do **not** hand-edit disks or run raw `virsh` teardown commands against the test VM — see the safety rules below. The S3/S4 (suspend/hibernate) E2E test on the installed VM is `tests/qemu_suspend_hibernate_test.sh` (shared VM helpers in `tests/vm.sh`; spec in `docs/e2e_boot_test.md` section 4) — it never touches the ISO or the VM's root disk (the VM CONFIG stage may power the domain off and redefine its XML with the working-VM blocks; a configuration change, not a VM recreation).
 
 ### When to use it
 
@@ -190,6 +193,10 @@ Required:
 Options:
   --config FILE            Config template (default: configs/example-uefi.conf)
   --reinstall              Skip VM setup, re-run install on the existing VM (passes --reinstall to installer)
+  --verify-only          Fast re-test: reboot the existing installed VM (hard virsh reset) and
+                        verify it boots through the serial console gate (GRUB menu, LUKS
+                        prompt) and is reachable via SSH. No ISO boot, no install. For
+                        LUKS, asserts exactly one passphrase prompt.
   --destroy-vm             Tear down the VM + root disk at the END, but ONLY if the install succeeded
   --cpu-arch ARCH          x86_64 (default) or i686
   --firmware FW            uefi (default) or bios

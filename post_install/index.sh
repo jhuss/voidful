@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Post-install task index — the installer-context orchestrator.
-# Executed by the installer's stage 8 (POST_INSTALLATION_SCRIPT) while
+# Executed by the installer's stage 7 (POST_INSTALLATION_SCRIPT) while
 # the target is still mounted and the LUKS mappers are open.
 #
 # The task scripts are self-contained (they source only
@@ -20,8 +20,9 @@ set -euo pipefail
 # nested mounts, so nothing is left attached.
 #
 # To add a new post-install script: create post_install/<name>.sh and
-# add one line below, in the order you want it to run — AND add the
-# same line to post_install.sh (the task list is duplicated by design).
+# add one line below, in the order you want it to run. post_install.sh
+# (standalone) needs no change — it discovers post_install/*.sh
+# automatically.
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALLER_DIR="$(dirname "${SELF_DIR}")"
@@ -63,7 +64,8 @@ export POST_INSTALL_MODE="installer"
 
 log_info "Post-install: running task scripts"
 
-bash "${SELF_DIR}/install_grub_theme.sh"
+bash "${SELF_DIR}/grub_theme.sh"
+bash "${SELF_DIR}/update_os.sh"
 
 # bash "${SELF_DIR}/<next-task>.sh"
 

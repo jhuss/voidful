@@ -34,8 +34,20 @@ The following environment variables are read by the installer when the config fi
 |---|---|
 | `LUKS_PASSPHRASE` | LUKS passphrase (at least one of this or `LUKS_KEYFILE` required if any partition has `--luks "yes"`) |
 | `LUKS_KEYFILE` | Path to LUKS keyfile on live ISO (at least one of this or `LUKS_PASSPHRASE` required if any partition has `--luks "yes"`; both can be set for passphrase + keyfile fallback) |
-| `ROOT_PASS` | Root password |
-| `USER_PASS` | Regular user password |
+| `HOSTNAME` | System hostname (default `voidful`) |
+| `LOCALE` | System locale (e.g. `en_US.UTF-8`; default `en_US.UTF-8`) |
+| `KEYMAP` | Console keymap (e.g. `us`; default `us`; persisted to `/etc/rc.conf`, applied at boot) |
+| `TIMEZONE` | Timezone name under `/usr/share/zoneinfo` (default: unset / system default) |
+| `USER_LOGIN` | Login username (required if `CREATE_USER="yes"`) |
+| `USERNAME` | Display name / GECOS comment (defaults to `${USER_LOGIN}`) |
+| `USER_GROUPS` | Comma-separated supplementary groups (default `wheel`) |
+| `USER_PASS` | Regular user password (env var or config; skipped when unset, no interactive prompt) |
+| `ROOT_PASS` | Root password (env var or config; skipped when unset, no interactive prompt) |
+| `ENABLED_SERVICES` | Comma-separated list of runit services to enable |
+| `NETWORK_MODE` | Network mode: `dhcp` or `static` |
+| `NETWORK_DEVICE` | Network device name (e.g. `eth0`) |
+| `NETWORK_IP` | Static IP address (used when `NETWORK_MODE=static`) |
+| `NETWORK_GATEWAY` | Default gateway (used when `NETWORK_MODE=static`) |
 | `POST_INSTALLATION_SCRIPT` | Path to a bash script run before teardown (`stage_post_install()`); unset: stage skipped |
 
 ## Configuration File Discovery
@@ -57,7 +69,7 @@ Configuration values are resolved in this order (highest priority first):
 2. **Config file** — values defined in `configs/*.conf`
 3. **Defaults** — hardcoded defaults in the installer
 
-> **Note:** Environment variables (`LUKS_PASSPHRASE`, `ROOT_PASS`, `USER_PASS`, `POST_INSTALLATION_SCRIPT`, `LUKS_KEYFILE`) are read only when the config file does not set them — the sourced config file wins, and CLI arguments win over both (they are applied after the config file is sourced).
+> **Note:** All the environment variables in the table above are read only when the config file does not set them — the sourced config file wins, and CLI arguments win over both (they are applied after the config file is sourced).
 
 ## Example Usage
 

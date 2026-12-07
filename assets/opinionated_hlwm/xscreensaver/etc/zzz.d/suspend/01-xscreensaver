@@ -1,0 +1,17 @@
+#!/bin/sh
+# /etc/zzz.d/suspend/01-xscreensaver
+# Lock active X11 XScreenSaver session before suspend/hibernate (zzz, ZZZ, elogind)
+
+[ "$1" = "post" ] && exit 0
+
+XS_PID=$(pgrep -x xscreensaver | head -n1)
+if [ -n "$XS_PID" ]; then
+    X_USER=$(ps -o user= -p "$XS_PID" | tr -d ' ')
+    XS_ENV=$(tr '\0' '\n' < "/proc/$XS_PID/environ")
+    XS_DISP=$(printf '%s\n' "$XS_ENV" | sed -n 's/^DISPLAY=//p' | head -n1)
+    XS_XAUTH=$(printf '%s\n' "$XS_ENV" | sed -n 's/^XAUTHORITY=//p' | head -n1)
+    : "${XS_DISP:=:0}"
+
+    su -s /bin/sh "$X_USER" -c "DISPLAY='$XS_DISP' ${XS_XAUTH:+XAUTHORITY='$XS_XAUTH'} xscreensaver-command -lock" >/dev/null 2>&1
+    sleep 1
+fi

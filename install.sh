@@ -481,7 +481,7 @@ stage_chroot() {
     log_success "Chroot configuration complete"
 }
 
-# Stage 8: Post-Install Script
+# Stage 7: Post-Install Script
 #
 # Runs BEFORE stage_teardown: ${TARGET_DIR} is still mounted, LUKS mappers
 # are open, chroot bind mounts are already unmounted (last step of
@@ -497,7 +497,7 @@ stage_chroot() {
 #   the harness cd's before running).
 # TARGET_DIR and BOOTLOADER are passed to the script as inline env vars.
 stage_post_install() {
-    log_info "Stage 8: Post-Install Script"
+    log_info "Stage 7: Post-Install Script"
 
     if [[ -z "${POST_INSTALLATION_SCRIPT:-}" ]]; then
         log_info "No post-install script configured — skipping"
@@ -515,9 +515,9 @@ stage_post_install() {
     log_success "Post-install script complete"
 }
 
-# Stage 7: Teardown
+# Stage 8: Teardown
 stage_teardown() {
-    log_info "Stage 7: Teardown"
+    log_info "Stage 8: Teardown"
 
     _teardown
     MOUNTS_UNMOUNTED=true
@@ -532,7 +532,7 @@ stage_teardown() {
 _teardown() {
     # Flush the complete installer log to the target before unmounting.
     # The stage 4 clone only snapshotted the log at clone start; lines from
-    # stages 5-6 (cleanup, chroot configuration) were appended to the live log
+    # stages 5-7 (cleanup, chroot configuration, post-install) were appended to the live log
     # and would otherwise be lost when the system reboots from disk. The
     # target copy from the clone is a strict prefix of the live log, so the
     # replacement loses nothing. The findmnt guard skips the flush on the
@@ -596,7 +596,7 @@ _teardown() {
     log_info "Teardown complete"
 }
 
-# Stage 8: End-Action
+# Stage 9: End-Action
 stage_end_action() {
     log_info "Stage 9: End-Action (${END_ACTION})"
 

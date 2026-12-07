@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+
+# this is a simple config for herbstluftwm
+
+hc() {
+    herbstclient "$@"
+}
+
+hc emit_hook reload
+
+# remove all existing keybindings
+hc keyunbind --all
+
+# keybindings
+# if you have a super key you will be much happier with Mod set to Mod4
+Alt=Mod1    # Use alt as the main modifier
+Mod=Mod4   # Use the super key as the main modifier
+
+hc keybind $Mod-Shift-q spawn "$HOME/.config/rofi/scripts/power-menu.sh"
+hc keybind $Mod-Shift-r reload
+hc keybind $Mod-Shift-c close
+
+# apps & actions
+hc keybind $Mod-Return spawn "${TERMINAL:-kitty}" # use your $TERMINAL with xterm as fallback
+hc keybind $Mod-d spawn rofi -show drun -show-icons -m -1
+hc keybind $Alt-Return spawn "$HOME/.config/rofi/scripts/win-menu.sh"
+hc keybind $Mod-n spawn "$HOME/.config/rofi/scripts/dunst-history.sh"
+hc keybind $Mod-Alt-l spawn xscreensaver-command -lock
+
+# basic movement in tiling and floating mode
+# focusing clients
+hc keybind $Mod-Left  focus left
+hc keybind $Mod-Down  focus down
+hc keybind $Mod-Up    focus up
+hc keybind $Mod-Right focus right
+hc keybind $Mod-h     focus left
+hc keybind $Mod-j     focus down
+hc keybind $Mod-k     focus up
+hc keybind $Mod-l     focus right
+
+# moving clients in tiling and floating mode
+hc keybind $Mod-Shift-Left  shift left
+hc keybind $Mod-Shift-Down  shift down
+hc keybind $Mod-Shift-Up    shift up
+hc keybind $Mod-Shift-Right shift right
+hc keybind $Mod-Shift-h     shift left
+hc keybind $Mod-Shift-j     shift down
+hc keybind $Mod-Shift-k     shift up
+hc keybind $Mod-Shift-l     shift right
+
+# splitting frames
+# create an empty frame at the specified direction
+hc keybind $Mod-u  chain , split bottom 0.5 , spawn "$HOME/.config/herbstluftwm/scripts/update-frame-deco.sh"
+hc keybind $Mod-o  chain , split right  0.5 , spawn "$HOME/.config/herbstluftwm/scripts/update-frame-deco.sh"
+hc keybind $Mod-r  chain , remove , spawn "$HOME/.config/herbstluftwm/scripts/update-frame-deco.sh"
+# let the current frame explode into subframes
+hc keybind $Mod-Control-space chain , split explode , spawn "$HOME/.config/herbstluftwm/scripts/update-frame-deco.sh"
+
+# resizing frames and floating clients
+resizestep=0.02
+hc keybind $Mod-Control-h       resize left +$resizestep
+hc keybind $Mod-Control-j       resize down +$resizestep
+hc keybind $Mod-Control-k       resize up +$resizestep
+hc keybind $Mod-Control-l       resize right +$resizestep
+hc keybind $Mod-Control-Left    resize left +$resizestep
+hc keybind $Mod-Control-Down    resize down +$resizestep
+hc keybind $Mod-Control-Up      resize up +$resizestep
+hc keybind $Mod-Control-Right   resize right +$resizestep
+
+# tags
+tag_names=( {1..9} )
+tag_keys=( {1..9} 0 )
+
+hc rename default "${tag_names[0]}" || true
+for i in "${!tag_names[@]}" ; do
+    hc add "${tag_names[$i]}"
+    key="${tag_keys[$i]}"
+    if [ -n "$key" ] ; then
+        hc keybind "$Mod-$key" use_index "$i"
+        hc keybind "$Mod-Shift-$key" move_index "$i"
+    fi
+done
+
+# cycle through tags
+hc keybind $Mod-period use_index +1 --skip-visible
+hc keybind $Mod-comma  use_index -1 --skip-visible
+
+# layouting
+hc keybind $Mod-s floating toggle
+hc keybind $Mod-f fullscreen toggle
+hc keybind $Mod-Shift-f set_attr clients.focus.floating toggle
+hc keybind $Mod-Shift-d set_attr clients.focus.decorated toggle
+hc keybind $Mod-Shift-m set_attr clients.focus.minimized true
+hc keybind $Mod-Control-m jumpto last-minimized
+hc keybind $Mod-p pseudotile toggle
+# The following cycles through the available layouts within a frame, but skips
+# layouts, if the layout change wouldn't affect the actual window positions.
+# I.e. if there are two windows within a frame, the grid layout is skipped.
+hc keybind $Mod-space                                                           \
+            or , and . compare tags.focus.curframe_wcount = 2                   \
+                     . cycle_layout +1 vertical horizontal max vertical grid    \
+               , cycle_layout +1
+
+# mouse
+hc mouseunbind --all
+hc mousebind $Mod-Button1 move
+hc mousebind $Mod-Button2 zoom
+hc mousebind $Mod-Button3 resize
+
+# audio keys
+VOL_SCRIPT="$HOME/.config/herbstluftwm/scripts/volume.sh"
+hc keybind XF86AudioRaiseVolume spawn "$VOL_SCRIPT" up 5
+hc keybind XF86AudioLowerVolume spawn "$VOL_SCRIPT" down 5
+hc keybind XF86AudioMute        spawn "$VOL_SCRIPT" mute
+hc keybind XF86AudioMicMute     spawn "$VOL_SCRIPT" mic-mute
+
+# focus
+hc keybind $Mod-BackSpace   cycle_monitor
+hc keybind $Mod-Tab         spawn "$HOME/.config/rofi/scripts/alt-tab.sh"
+hc keybind $Mod-Shift-Tab   spawn "$HOME/.config/rofi/scripts/alt-tab.sh"
+hc keybind $Mod-c cycle
+hc keybind $Mod-i jumpto urgent
+
+# theme (Dark Nord)
+hc attr theme.tiling.reset 1
+hc attr theme.floating.reset 1
+hc set frame_border_active_color '#81a1c1cc'
+hc set frame_border_normal_color '#2e3440cc'
+hc set frame_bg_normal_color '#323946aa'
+hc set frame_bg_active_color '#81a1c1aa'
+hc set always_show_frame on
+hc set show_frame_decorations 'none'
+hc set frame_bg_transparent off
+hc set frame_border_width 0
+hc set frame_gap 2
+
+hc attr theme.padding_top 2
+hc attr theme.title_height 10
+hc attr theme.title_when always
+# hc attr theme.title_font 'Dejavu Sans:pixelsize=12'  # example using Xft
+hc attr theme.title_font '-*-terminus-medium-*-*-*-12-*-*-*-*-*-*-*'
+hc attr theme.title_align center
+hc attr theme.title_depth 2  # space below the title's baseline
+hc attr theme.active.color '#81a1c1'
+hc attr theme.title_color '#2e3440'
+hc attr theme.normal.color '#4c566a'
+hc attr theme.urgent.color '#b84f59'
+hc attr theme.tab_color '#21252d'
+hc attr theme.active.tab_color '#323946'
+hc attr theme.active.tab_outer_color '#81a1c1'
+hc attr theme.active.tab_title_color '#d8dee9'
+hc attr theme.normal.title_color '#838995'
+hc attr theme.inner_width 1
+hc attr theme.inner_color '#2e3440'
+hc attr theme.border_width 1
+hc attr theme.floating.border_width 2
+hc attr theme.floating.outer_width 1
+hc attr theme.floating.outer_color '#2e3440'
+hc attr theme.active.inner_color '#81a1c1'
+hc attr theme.urgent.inner_color '#c3674a'
+hc attr theme.normal.inner_color '#4c566a'
+# copy inner color to outer_color
+for state in active urgent normal ; do
+    hc substitute C theme.${state}.inner_color \
+        attr theme.${state}.outer_color C
+done
+hc attr theme.tiling.outer_width 1
+hc attr theme.background_color '#21252d'
+
+hc set window_gap 0
+hc set frame_padding 0
+hc set smart_window_surroundings off
+hc set smart_frame_surroundings on
+hc set mouse_recenter_gap 0
+
+# rules
+hc unrule -F
+#hc rule class=XTerm tag=3 # move all xterms to tag 3
+hc rule focus=on # normally focus new clients
+hc rule floatplacement=smart
+#hc rule focus=off # normally do not focus new clients
+# give focus to most common terminals
+#hc rule class~'(.*[Rr]xvt.*|.*[Tt]erm|Konsole)' focus=on
+hc rule windowtype~'_NET_WM_WINDOW_TYPE_(DIALOG|UTILITY|SPLASH)' floating=on
+hc rule windowtype='_NET_WM_WINDOW_TYPE_DIALOG' focus=on
+hc rule windowtype~'_NET_WM_WINDOW_TYPE_(NOTIFICATION|DOCK|DESKTOP)' manage=off
+hc rule fixedsize floating=on
+
+hc set tree_style '╾│ ├└╼─┐'
+
+# unlock, just to be sure
+hc unlock
+
+# do multi monitor setup here, e.g.:
+# hc set_monitors 1280x1024+0+0 1280x1024+1280+0
+
+# Native monitor detection and no-swap behavior when changing tag
+hc set auto_detect_monitors true
+hc set swap_monitors_to_get_tag false
+hc detect_monitors
+
+# Session daemons (avoids duplicates when reloading with Mod+Shift+r)
+#pgrep -x dunst > /dev/null || dunst &
+#pgrep -x copyq > /dev/null || copyq &
+
+# Set the active frame to use with picom
+pkill -f "herbstclient --idle.*update-frame-deco.sh" 2>/dev/null
+"$HOME/.config/herbstluftwm/update-frame-deco.sh" &
+herbstclient --idle '(tag_changed|reload)' | while read -r _; do
+    "$HOME/.config/herbstluftwm/update-frame-deco.sh"
+done &
+
+# If you use a physical KVM and need RandR to enable/disable outputs automatically when switching:
+if command -v srandrd > /dev/null; then
+    pgrep -x srandrd > /dev/null || srandrd xrandr --auto &
+fi
+
+# Start or sync the dynamic eww bars
+if ! pgrep -f "monitor-watcher.sh" > /dev/null; then
+    "$HOME/.config/eww/scripts/monitor-watcher.sh" &
+else
+    "$HOME/.config/eww/scripts/sync-monitors.sh"
+fi
+

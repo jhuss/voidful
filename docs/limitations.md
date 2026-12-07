@@ -36,6 +36,7 @@ This document lists features that the voidful installer does **not** currently s
 |------|----------|-----|
 | **Non-LUKS root + LUKS non-root partitions** | Per-device prompt (one per encrypted partition) | Single-prompt mode requires the root to be LUKS: the shared keyfile lives on the decrypted root, which cannot be read before the root itself is unlocked. dracut therefore unlocks the non-root devices with individual prompts. |
 | **`LUKS_KEYFILE` set (keyfile mode)** | Per-device prompt (one per encrypted partition) | The user keyfile is intentionally **not** copied into the initramfs (it stays on the decrypted root only). At boot, dracut cannot read it yet, so it falls back to the interactive passphrase prompt for every `rd.luks.uuid` device. The passphrase (LUKS slot 0) always works; the keyfile automates post-install mounts, not the initial boot. |
+| **Hibernation resume on a LUKS-encrypted swap partition** | ⚠️ Not configured | `post_install/suspend_hibernate.sh` skips the `resume=` kernel parameter when the fstab swap entry is a `/dev/mapper/` device: resuming from hibernation would need the swap device's own keyfile in the initramfs (a swap *file* on the encrypted root does work — the root's LUKS is unlocked by the initramfs at boot). Remedy: add the swap LUKS device to `/etc/crypttab` and rebuild the initramfs manually. |
 
 ### Bootloader
 
@@ -55,6 +56,7 @@ This document lists features that the voidful installer does **not** currently s
 | **Custom runit services** | ✅ Supported | The stock layout is restored in the chroot (real live-ISO `/var/service` directory replaced by the stock symlink to `/run/runit/runsvdir/current`); `ENABLED_SERVICES` are linked into the watched `default` runsvdir alongside the 12-service live base set. |
 | **Locale generation** | ✅ Supported | Single locale via `LOCALE` variable. |
 | **Install-time package list** | ❌ Not supported | No `INSTALL_PACKAGES` support (removed — it required network `xbps-install -Sy`). The offline clone installs only the live ISO's rootfs; add packages post-installation. |
+| **Suspend / hibernate (S3/S4)** | ⚠️ Partial | Not enabled by default: the on-demand task `sudo ./post_install.sh suspend_hibernate` writes `resume=`/`resume-offset=` into the GRUB command line and installs one-shot runit services (`sv once suspend` / `sv once hibernate`; stopped at boot via `down` files). S4 hibernate + resume-from-image is validated on QEMU (q35 + ICH9 + OVMF — S4 fully supported there, see `docs/post_install.md`). Gaps: LUKS-encrypted swap partitions (see Boot Edge Cases); test-VM anomalies: a post-resume self-reboot (RESOLVED 2026-11-22 — QEMU iTCO watchdog; test VM patched), one failed resume (cycle 7; open); S3 hangs mid-transition on an unconfigured test VM (`<pm>` `enabled='no'`) — the automated test applies the working-VM config first (VM CONFIG stage) and S3 passes 5/5 (verified 2026-11-22; see `docs/post_install.md` S3/S4 section and `docs/e2e_boot_test.md` known issue 3). |
 
 ## Hardware Limitations
 

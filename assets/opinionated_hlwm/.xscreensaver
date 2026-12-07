@@ -1,0 +1,33 @@
+timeout:        0:10:00
+cycle:          0:10:00
+lock:           True
+lockTimeout:    0:00:00
+passwdTimeout:  0:00:30
+visualID:       default
+installColormap: True
+verbose:        False
+splash:         False
+splashDuration: 0:00:00
+demoCommand:    xscreensaver-settings
+newLoginCommand:
+
+dpmsEnabled:    True
+dpmsQuickOff:   False
+dpmsStandby:    0:15:00
+dpmsSuspend:    0:20:00
+dpmsOff:        0:30:00
+
+grabDesktopImages:  False
+grabVideoFrames:    False
+chooseRandomImages: False
+
+mode:           blank
+selected:       -1
+
+fade:           False
+unfade:         False
+fadeSeconds:    0:00:01
+fadeTicks:      20
+
+ignoreUninstalledPrograms: True
+captureStderr:  False
