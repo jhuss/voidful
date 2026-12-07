@@ -2,7 +2,7 @@
 
 **voidful** is an unattended, fully offline installer for Void Linux. It runs from the official Void Linux live ISO and performs a complete bare-metal installation — partitioning, optional LUKS encryption, system clone, post-install configuration, and GRUB bootloader installation — with **zero internet connection**.
 
-Version: `0.1.0` · License: [MIT](LICENSE)
+[demo](https://github.com/user-attachments/assets/961e978d-0ff6-4694-9060-9c7e3bb909e1)
 
 ## How it works
 
