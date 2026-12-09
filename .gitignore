@@ -6,3 +6,4 @@ docs/adr/*
 
 # QEMU test artifacts
 .voidful-test-disk.qcow2
+.voidful-*

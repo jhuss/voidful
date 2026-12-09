@@ -25,7 +25,7 @@ The sequential **9-stage** workflow that performs a complete Void Linux installa
 A validation-only execution path (`--dry-run` flag) that loads and validates configuration without performing any disk operations.
 
 ### Test Mode
-A safe preview execution path (`--test-mode` flag) that generates a complete operational plan without performing any operations. Prints: sfdisk layout, mount plan, tar command, chroot commands. Exits 0 on success, 1 on failure. NEVER touches the target disk.
+A safe preview execution path (`--test-mode` flag) that generates a complete operational plan without performing any operations. Prints: sfdisk layout, mount plan, tar command, chroot commands. Exits 0 on success, 1 on failure. NEVER writes to the target disk — the one exception is opening `REUSE`+LUKS containers for identity verification, which is reversible device-mapper state only, no disk writes (`docs/luks.md`).
 
 ### Pre-flight Check
 The first pipeline stage that verifies: root privileges, boot mode (UEFI/BIOS), target disk availability, and disk is not the host machine.
@@ -336,3 +336,19 @@ LUKS credentials (`LUKS_PASSPHRASE`, `LUKS_KEYFILE`) must never be committed to 
 
 ### Keyfile Permissions
 Keyfiles on the target system are stored at `/etc/cryptsetup-keys/<basename>` (the keyfile's original basename from the live ISO) with permissions `0400` and owner `root:root`.
+
+---
+
+## 14. Reinstall & Reuse Modes
+
+### Reinstall Mode
+The `--reinstall` CLI-flag execution path: unmount the previously installed system (partitions, LUKS sub-device mounts, and LUKS mappers), then run the **full** pipeline (fresh re-layout via `sfdisk`). The OS is reinstalled from scratch; **no partition data is preserved.**
+
+### Reuse Mode
+A per-partition execution path (there is no CLI flag — it is declared per partition): `REUSE` partitions keep their existing data. The partition table is never regenerated; the config partition list maps 1:1 (by position) onto the on-disk layout, `REUSE` partitions are left untouched, and non-`REUSE` partitions are wiped and reformatted **in place**. Composable with Reinstall Mode: reinstalling the OS while preserving data (e.g. `REUSE /home`) is a valid combination — the two are orthogonal (Reinstall: full re-layout, no data preserved; Reuse: no re-layout, data preserved per partition).
+
+### REUSE Partition
+A partition declared with `--reuse "yes"`: kept untouched (no `mkfs`, no wipe), verified by FSTYPE and identity token (`--uuid`, compared against the on-disk UUID reported by `lsblk` — the filesystem UUID for ext4/xfs/btrfs, the LUKS container UUID for `crypto_LUKS`, the volume serial for vfat) before the install proceeds. `REUSE` is forbidden on `/` (the clone is a `tar` merge) and swap is never `REUSE` (always reformatted).
+
+### REUSE_MODE
+A global derived from the config: `true` when at least one partition is declared `--reuse "yes"`, `false` otherwise. The single branch flag for the partitioning/formatting paths.

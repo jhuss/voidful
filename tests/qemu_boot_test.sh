@@ -39,7 +39,7 @@ source "${SCRIPT_DIR}/vm.sh"
 ISO=""
 VM_NAME="voidful-test"
 CONSOLE_HOST="127.0.0.1"
-CONSOLE_PORT=12750
+CONSOLE_PORT="${CONSOLE_PORT:-12750}"
 # shellcheck disable=SC2034  # consumed by sourced vmconsole.sh
 CONSOLE_TRANSCRIPT="/tmp/voidful-console-${VM_NAME}.log"
 BOOT_VERIFY_FAILED=0
@@ -115,6 +115,19 @@ ssh_run() {
     local pass="$1" target="$2"
     shift 2
     sshpass -p "${pass}" ssh "${SSH_OPTS[@]}" "${target}" "$@" 2>/dev/null
+}
+
+# guest_sudo <command> — run a privileged command on the installed system:
+# BOOT_USER has password-based sudo (Void 'wheel'; login password == sudo
+# password == BOOT_PASS). The password is base64-encoded to survive any
+# characters in it. Requires BOOT_PASS/BOOT_USER/VM_GUEST_IP to be set
+# (the installed-system credentials, e.g. from extract_install_credentials).
+guest_sudo() {
+    local cmd="${1}"
+    local pass_b64
+    pass_b64=$(printf '%s' "${BOOT_PASS}" | base64 -w0)
+    ssh_run "${BOOT_PASS}" "${BOOT_USER}@${VM_GUEST_IP}" \
+        "echo ${pass_b64} | base64 -d | sudo -S ${cmd}"
 }
 
 # scp_run: the final argument is the destination (a local path; it becomes
@@ -337,20 +350,9 @@ setup_disk() {
     qemu-img create -f qcow2 "${DISK_FILE}" "${DISK_SIZE}"
     log_success "Virtual disk ready"
 
-    # Remove the domain's OVMF NVRAM (stale from a previous run). destroy_vm()
-    # already undefines with --nvram, but if that fails (the fallback
-    # undefine without --nvram then succeeds) the NVRAM file survives and the
-    # next virt-install run reuses it: OVMF with --boot menu=on halts at the
-    # boot menu waiting for F2/F8 input because the old boot entries exist.
-    # A fresh NVRAM has no entries, so no menu is shown and OVMF falls back
-    # to the default boot order (empty disk, then ISO cdrom).
-    local stale_nvram
-    for stale_nvram in /var/lib/libvirt/qemu/nvram/"${VM_NAME}"*; do
-        if [[ -e "${stale_nvram}" ]]; then
-            log_info "Removing stale OVMF NVRAM: ${stale_nvram}"
-            rm -f "${stale_nvram}"
-        fi
-    done
+    # Remove stale OVMF NVRAM (see cleanup_nvram in vm.sh: with stale NVRAM
+    # holding old boot entries, OVMF halts at the boot menu).
+    cleanup_nvram
 }
 
 # ---------------------------------------------------------------------------
@@ -373,10 +375,15 @@ create_vm() {
         extra_args+=(--cpu core2duo)
     fi
 
-    # Boot: uefi needs q35 machine + uefi boot flag, bios uses default
+    # Boot: uefi needs q35 machine + uefi boot flag, bios uses default.
+    # Both branches boot cdrom first: on a fresh OVMF NVRAM the firmware
+    # otherwise boots a bootable target disk (the reuse case's overlay of
+    # the installed base) and never reaches the live ISO. The order only
+    # seeds the initial NVRAM — verify_boot reuses the domain and NVRAM
+    # then remembers the installed system's boot entry.
     # shellcheck disable=SC2054
     if [[ "${FIRMWARE}" == "uefi" ]]; then
-        extra_args+=(--machine q35 --boot uefi,menu=on)
+        extra_args+=(--machine q35 --boot uefi,menu=on,cdrom,hd)
     else
         extra_args+=(--boot cdrom)
     fi
@@ -731,6 +738,14 @@ run_installation() {
     if [[ -n "${LUKS_PASSPHRASE}" ]]; then
         install_prefix="${install_prefix} LUKS_PASSPHRASE='${LUKS_PASSPHRASE}'"
     fi
+    # Inject the LUKS keyfile path into the installer's environment, only when
+    # set. Combined passphrase+keyfile mode bakes a slot-1 keyfile entry into
+    # the installed system's crypttab (used by the runtime post-boot mount);
+    # the keyfile is not in the initramfs, so the first boot still prompts for
+    # the passphrase and the console protocol asserts exactly one prompt.
+    if [[ -n "${LUKS_KEYFILE:-}" ]]; then
+        install_prefix="${install_prefix} LUKS_KEYFILE='${LUKS_KEYFILE}'"
+    fi
     # e2e only: bake console=ttyS0 into the LUKS cmdline (see docs/luks.md) so
     # the passphrase prompt reaches the serial pty the console feeder watches.
     # Unset in real installs, where the prompt must stay on the physical
@@ -1046,11 +1061,13 @@ verify_boot() {
         return 1
     fi
 
-    # Reap the console protocol and assert the single-prompt invariant
-    # (LUKS only). The job is already done here: the IP/SSH gates only
-    # passed after the prompt was answered, so this is a no-block reap.
+    # Reap the console protocol and assert the prompt-count invariant
+    # (LUKS only: passphrase-only and keyfile-combined modes each expect
+    # exactly one prompt — the user keyfile is not in the initramfs, so
+    # boot still prompts). The job is already done here: the IP/SSH gates
+    # only passed after the prompt was answered, so this is a no-block reap.
     if ! _collect_console_protocol; then
-        log_error "Boot verification FAILED: LUKS prompt count != 1 (see transcript ${CONSOLE_TRANSCRIPT})"
+        log_error "Boot verification FAILED: LUKS prompt count mismatch (expected exactly 1 — see transcript ${CONSOLE_TRANSCRIPT})"
         return 1
     fi
 
@@ -1087,8 +1104,8 @@ verify_boot() {
             log_warn "Could not copy verify_installed_system.sh to the installed system"
         local verify_out
         local verify_rc=0
-        verify_out=$(ssh_run "${BOOT_PASS}" "${BOOT_USER}@${VM_GUEST_IP}" \
-            "echo '${BOOT_PASS}' | sudo -S TIMEZONE_EXPECTED='${verify_tz}' bash /tmp/voidful-tests/verify_installed_system.sh") || verify_rc=$?
+        verify_out=$(guest_sudo \
+            "TIMEZONE_EXPECTED='${verify_tz}' bash /tmp/voidful-tests/verify_installed_system.sh") || verify_rc=$?
         echo "--- VERIFY_INSTALLED_SYSTEM (rc=${verify_rc}) ---"
         echo "${verify_out}"
         echo "--- END VERIFY_INSTALLED_SYSTEM ---"
@@ -1248,11 +1265,13 @@ verify_only() {
         return 1
     fi
 
-    # Reap the console protocol and assert the single-prompt invariant
-    # (LUKS only). The job is already done here: the IP/SSH gates only
-    # passed after the prompt was answered, so this is a no-block reap.
+    # Reap the console protocol and assert the prompt-count invariant
+    # (LUKS only: passphrase-only and keyfile-combined modes each expect
+    # exactly one prompt — the user keyfile is not in the initramfs, so
+    # boot still prompts). The job is already done here: the IP/SSH gates
+    # only passed after the prompt was answered, so this is a no-block reap.
     if ! _collect_console_protocol; then
-        log_error "Re-test FAILED: LUKS prompt count != 1 (see transcript ${CONSOLE_TRANSCRIPT})"
+        log_error "Re-test FAILED: LUKS prompt count mismatch (expected exactly 1 — see transcript ${CONSOLE_TRANSCRIPT})"
         return 1
     fi
 
@@ -1289,8 +1308,8 @@ verify_only() {
             log_warn "Could not copy verify_installed_system.sh to the installed system"
         local verify_out
         local verify_rc=0
-        verify_out=$(ssh_run "${BOOT_PASS}" "${BOOT_USER}@${VM_GUEST_IP}" \
-            "echo '${BOOT_PASS}' | sudo -S TIMEZONE_EXPECTED='${verify_tz}' bash /tmp/voidful-tests/verify_installed_system.sh") || verify_rc=$?
+        verify_out=$(guest_sudo \
+            "TIMEZONE_EXPECTED='${verify_tz}' bash /tmp/voidful-tests/verify_installed_system.sh") || verify_rc=$?
         echo "--- VERIFY_INSTALLED_SYSTEM (rc=${verify_rc}) ---"
         echo "${verify_out}"
         echo "--- END VERIFY_INSTALLED_SYSTEM ---"
@@ -1309,9 +1328,41 @@ verify_only() {
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# boot_live_vm <label>
+# ---------------------------------------------------------------------------
+# Boot the live ISO (the installer source) with DISK_FILE as the target
+# disk and wait until the live-ISO session is usable (VM up, console wired
+# to tcp, IP detected, sshd + SSH + sudo working, hardware detected). Used
+# by main() (full mode) and by tests/qemu_reuse_test.sh's
+# boot_vm_and_install (which calls destroy_vm + cleanup_nvram first — never
+# setup_disk, which would delete the disk the caller already prepared).
+#
+# Wire the serial console to tcp before the install runs: the live-ISO
+# session (and later the installed system after the verify_boot reboot)
+# then exposes the console on CONSOLE_PORT for tests/vmconsole.sh the
+# whole time. The define takes effect from the next start/reset, i.e. the
+# verify_boot reboot; a `virsh console` attach to a live pty-less domain
+# is not needed by the harness.
+boot_live_vm() {
+    local label="${1}"
+    create_vm || { log_error "${label}: VM creation failed"; return 1; }
+    _wire_serial_tcp || log_warn "${label}: could not rewire serial to tcp on port ${CONSOLE_PORT}"
+    # 5s polls; 30 (150s) is the default — a live-ISO user-space boot on a
+    # loaded host (other domains, generic osinfo) can exceed it; the LUKS
+    # paths pass a larger budget the same way.
+    get_vm_ip "${LIVE_BOOT_IP_RETRIES:-30}" || { log_error "${label}: VM did not get an IP"; return 1; }
+    log_info "Waiting for sshd to be ready on ${VM_GUEST_IP}..."
+    _wait_for_sshd_ready "${VM_GUEST_IP}" || { log_error "${label}: sshd port not reachable on ${VM_GUEST_IP} after 30s"; return 1; }
+    wait_for_ssh || { log_error "${label}: SSH not available after VM boot"; return 1; }
+    check_sudo || { log_error "${label}: sudo check failed"; return 1; }
+    detect_vm_hardware || { log_error "${label}: hardware detection failed"; return 1; }
+}
+
 main() {
     parse_args "$@"
     validate_prerequisites
+    _check_console_port_free || exit 1
 
     # ── Verify-only mode: fast re-test of the existing installed VM ──
     if [[ "${VERIFY_ONLY}" == "true" ]]; then
@@ -1458,55 +1509,22 @@ main() {
 
     setup_disk
 
-    # Phase 1: Boot and detect
-    create_vm
-    # Wire the serial console to tcp before the install runs: the live-ISO
-    # session (and later the installed system after the verify reboot) then
-    # exposes the console on CONSOLE_PORT for tests/vmconsole.sh the whole
-    # time. The define takes effect from the next start/reset, i.e. the
-    # verify_boot reboot; a `virsh console` attach to a live pty-less domain
-    # is not needed by the harness.
-    _wire_serial_tcp || log_warn "Could not rewire serial to tcp on port ${CONSOLE_PORT}; console output will be unavailable"
-    if ! get_vm_ip; then
-        log_error "VM did not get an IP address"
-        exit 1
-    fi
-    # Wait for sshd port to be reachable
-    log_info "Waiting for sshd to be ready on ${VM_GUEST_IP}..."
-    if ! _wait_for_sshd_ready "${VM_GUEST_IP}"; then
-        log_error "sshd port not reachable on ${VM_GUEST_IP} after 30s"
-        exit 1
-    fi
+    # Phase 1: Boot the live ISO and detect (VM up, console wired, IP, sshd,
+    # SSH, sudo, hardware — see boot_live_vm)
+    boot_live_vm "main" || exit 1
 
-    # Wait for SSH authentication
-    if ! wait_for_ssh; then
-        log_error "SSH not available after VM boot"
-        exit 1
-    fi
-
-    # Verify sudo
-    if ! check_sudo; then
-        exit 1
-    fi
-
-    # Phase 2: Detect VM hardware
-    if ! detect_vm_hardware; then
-        log_error "Hardware detection failed"
-        exit 1
-    fi
-
-    # Phase 3: Generate adapted config
+    # Phase 2: Generate adapted config
     local generated_config="/tmp/voidful-vm-config.conf"
     generate_config "${CONFIG_TEMPLATE}" "${VM_DISK_PATH}" "${VM_BOOT_MODE}" "${generated_config}"
 
-    # Phase 4: Copy files + config
+    # Phase 3: Copy files + config
     copy_files
     if ! copy_config "${generated_config}"; then
         log_error "Config copy failed"
         exit 1
     fi
 
-    # Phase 5: Run installation
+    # Phase 4: Run installation
     local remote_config="${REMOTE_INSTALLER_DIR}/${REMOTE_CONFIG_NAME}"
     if ! run_installation "${remote_config}"; then
         log_error "Installation failed"
@@ -1520,13 +1538,13 @@ main() {
         exit 1
     fi
 
-    # Phase 6: Final log inspection (while the VM is still on the live ISO,
+    # Phase 5: Final log inspection (while the VM is still on the live ISO,
     # before the boot verification reboots it into the installed system)
     echo ""
     log_info "=== Final Diagnostics ==="
     check_install_logs
 
-    # Phase 7: Boot verification (reboot into the installed system)
+    # Phase 6: Boot verification (reboot into the installed system)
     if [[ "${VERIFY_BOOT}" == "true" ]]; then
         echo ""
         extract_install_credentials "${generated_config}"
@@ -1573,4 +1591,8 @@ main() {
     return 0
 }
 
-main "$@"
+# Run as a script (not when sourced by tests/qemu_reuse_test.sh, which reuses
+# this harness's shared flow functions and overrides its globals).
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

@@ -12,7 +12,7 @@ Partitioning and formatting operations **irreversibly destroy all data** on the 
 2. **Check for mounted partitions**: Ensure no partitions on the target disk are currently mounted.
 3. **Confirm disk is not the host disk**: Verify the target disk is not the disk running the installer.
 4. **Warn the user**: Display a clear warning before proceeding.
-5. **Wipe existing signatures**: Remove any existing filesystem signatures **before** calling `sfdisk`. The order is: `wipefs -a` → `sfdisk` → `partx -u`.
+5. **Wipe existing signatures**: Remove any existing filesystem signatures **before** calling `sfdisk`. The order is: `wipefs -a` → `sfdisk` → `partx -u` (normal mode). Reuse mode instead wipes per-partition in place (see [Reuse Mode](#reuse-mode)).
 
 ## Disk Naming Conventions
 
@@ -171,8 +171,10 @@ Each call to `define_partition()` appends values to these arrays:
 | `PART_SIZES` | Partition sizes | `+100M`, `30G`, `` (remaining) |
 | `PART_FS` | Filesystem types | `vfat`, `ext4`, `btrfs` |
 | `PART_LUKS` | LUKS flag | `no`, `yes` |
+| `PART_REUSE` | Reuse Mode flag | `no` (default), `yes` |
+| `PART_UUIDS` | Identity token for REUSE partitions (the `--uuid` value) | `` (default empty) |
 
-The `PART_DEVICES` array is populated later by `lib/partitioning.sh` after the partition table is applied by `sfdisk` (e.g., `/dev/sda1`, `/dev/sda2`).
+The `PART_DEVICES` array is populated later by `lib/partitioning.sh`, after `sfdisk` is applied (normal mode) or by `map_partitions_for_reuse` (reuse mode) (e.g., `/dev/sda1`, `/dev/sda2`).
 
 ## Boot-Mode Partition Reconciliation
 
@@ -193,6 +195,36 @@ partition is removed from the layout before it is carved or formatted.
   consistent.
 
 See [`lib/partitioning.sh`](#) for the implementation.
+
+## Reuse Mode
+
+In Reuse Mode (`REUSE_MODE=true`, derived by `validate_config` when any partition is declared `--reuse "yes"` — see `docs/configuration.md`, "Reuse Mode"), the stage does **not** re-partition the disk. Instead of `wipe_and_partition`, the pipeline runs the pre-install unmount (the same gate as Reinstall Mode — `docs/luks.md`, "Pre-Install Unmount (Reinstall / Reuse)") and then `map_partitions_for_reuse()`. Normal mode is unchanged.
+
+### Mapping Contract
+
+`map_partitions_for_reuse()` (`lib/partitioning.sh`) maps the configured partitions — including the code-appended `/swap` when `SWAP_TYPE="partition"` — positionally onto the on-disk partitions, enumerated ascending by partition number via `lsblk`. The on-disk device names are authoritative for `PART_DEVICES` (not the computed prefix). Before any write it verifies identity:
+
+- **Count**: the on-disk partition count must equal the configured count exactly (the code-appended swap included). A mismatch aborts with both listings printed ("On-disk partitions (name | fs | serial)" / "Config partitions (mount | fs | luks | reuse | uuid)").
+- **REUSE partitions**: the on-disk fs type must equal the configured `--fs`, and the `--uuid` token must equal the on-disk UUID/serial — compared case-insensitively with dashes stripped, uniform across filesystem types (ext4/xfs/btrfs fs UUID, `crypto_LUKS` container UUID, vfat volume serial). For REUSE+LUKS the on-disk fs must be `crypto_LUKS`: the pre-existing container is opened with the provided credentials (a mapper already active from a prior run is skipped, so re-runs are idempotent), the inner filesystem is checked via `blkid` on the mapper, and the container UUID is the serial checked above.
+- **Non-REUSE partitions**: mapped by position only; cleared in place and reformatted (below).
+
+A count mismatch or any identity mismatch is a hard error that aborts **before any disk write** (default `fail` mode). Opening a REUSE+LUKS container is the one reversible exception — a device-mapper state change, not a disk write (see `docs/luks.md`, "REUSE: Pre-existing LUKS Container").
+
+### Steps Skipped in Reuse Mode
+
+Whole-disk `wipefs`, `sfdisk` layout generation, the `partx -u` rescan, `_adjust_partition_sizes_for_swap` (partition sizes are accepted but ignored), and `_reconcile_partitions_for_boot_mode`. The reconciliation skip means there is **no implicit EFI drop**: a UEFI-built base reused on BIOS hardware must still list the ESP — it is mapped (and identity-verified if REUSE) but unused at boot.
+
+### Formatting in Reuse Mode
+
+REUSE rows skip `mkfs` and LUKS container creation (`format_luks_partitions` skips them with a log line). Non-REUSE rows are cleared in place by `_clear_device_in_place()` — per-partition `wipefs -a`, before `mkfs` — and reformatted without re-partitioning. The per-partition wipe is what removes stale signatures (e.g. a leftover `crypto_LUKS` header) that the normal-mode whole-disk wipe used to clear.
+
+### LUKS Open in Reuse Mode
+
+`open_luks_partitions()` skips mappers already active **only in `REUSE_MODE`** — they were opened by `map_partitions_for_reuse()` (or a prior run). On a fresh install the guard is not applied: an already-active mapper is a hard failure (it would mask a different partition).
+
+### Test Mode
+
+In reuse mode, `--test-mode` runs `map_partitions_for_reuse <disk> report` instead of printing an sfdisk layout: it prints a mapping table (mount → device; per row fs type PASS/FAIL, serial PASS/FAIL; for REUSE+LUKS the container open state + inner fs), opens REUSE+LUKS containers (the one reversible exception, same as the production run), and continues past per-row failures instead of aborting on the first mismatch.
 
 ## sfdisk Layout Generation
 
@@ -245,7 +277,7 @@ After partitioning and formatting, `mount_filesystems()` mounts the target files
 Each btrfs partition is mounted by `_mount_btrfs_partition()` (called from `mount_filesystems()`):
 
 1. Mount the raw btrfs device (or LUKS mapper) to a temporary location.
-2. Create the subvolume (e.g. `@`, `@home`) if `PART_SUBVOLS` is set for that partition.
+2. **Create the subvolume if it does not yet exist** (e.g. `@`, `@home`) if `PART_SUBVOLS` is set for that partition. Subvolumes appear as directories on the temporary top-level mount, so an existing one (reinstall or reuse over an already-formatted disk) is left as-is and reused; a failed creation of a missing subvolume is a hard error (temporary mount cleaned up, install aborted) rather than being silently suppressed.
 3. Unmount and remove the temporary location.
 4. Mount the subvolume (`-o subvol=<name>`) at the partition's mount point.
 

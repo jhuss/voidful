@@ -674,6 +674,7 @@ EOT
     # \n, ...) intact.
     _agetty_escape "${issue_msg}"
     issue_msg="${AGERTY_ESCAPED}"
+    # shellcheck disable=SC2016  # $1 expands inside the chroot (positional), not on the host
     chroot "${CHROOT_TARGET_DIR}" bash -c '
         printf "%s" "$1" > /etc/issue' _ "${issue_msg}"
 }
@@ -1071,6 +1072,7 @@ _rebuild_initramfs() {
         # initramfs (dracut -i, per file: the two udev rules in all LUKS
         # modes, plus the single-prompt unlock script + finished hook; see
         # _generate_luks_boot_files).
+        # shellcheck disable=SC2016  # script runs inside the chroot; ${f}/${dracut_args[@]} defined there
         if ! chroot "${CHROOT_TARGET_DIR}" bash -c '
             mkdir -p /etc/dracut.conf.d
             echo "hostonly=yes" > /etc/dracut.conf.d/hostonly.conf
@@ -1224,18 +1226,12 @@ _install_grub() {
         fi
     else
         # BIOS: install GRUB to the MBR of the target disk via GRUB's biosdisk
-        # module. On real hardware (SATA/NVMe) biosdisk resolves the block
-        # device immediately, so this succeeds on the first attempt.
-        #
-        # Under virtualised environments (QEMU/SeaBIOS) firmware does not finish
-        # enumerating its boot devices until POST is well underway: the guest's
-        # /sys/dev/block/<dev> view stays empty and the ACPI RSDTR boot-order
-        # table is written late, so `grub-install /dev/sdX` fails with
-        # "cannot find a GRUB drive" when it runs at the bootloader step. We
-        # therefore retry with a bounded backoff until the disk is enumerated.
-        # On real hardware this resolves on attempt 1; under QEMU it simply
-        # waits for SeaBIOS to finish its POST — deterministic across both.
-        local disk_base grub_device rc attempt max_attempts=40 backoff=10
+        # module. The single attempt runs grub-install with
+        # --recheck --force --skip-fs-probe so GRUB probes the block device
+        # directly. If the disk is still not enumerated (e.g. under a
+        # LUKS+chroot environment, see docs/user_config.md) the step fails
+        # with "cannot find a GRUB drive" and the install stops.
+        local disk_base grub_device
         disk_base=$(basename "${TARGET_DISK:-/dev/sda}")
         
         # If the device is a partition, find its parent disk.

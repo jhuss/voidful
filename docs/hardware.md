@@ -43,6 +43,10 @@ Concretely:
 cannot use. The only UEFI-only partition today is an EFI System Partition (`/boot/efi`).
 When the machine boots from BIOS, that partition is dropped before the layout is built,
 so it neither wastes space nor gets mis-formatted. When UEFI is detected, it is kept.
+In reuse mode the reconciliation is skipped — the on-disk layout is authoritative and
+the config must list every partition, including firmware-incompatible ones (a
+UEFI-built base reused on BIOS hardware must still list the ESP; it is mapped but
+unused at boot).
 - `CHROOT_BOOT_MODE` (used to select the GRUB install target) derives from the
   reconciled `BOOT_MODE`, so a BIOS system installs MBR GRUB even if the config named
   a UEFI layout.

@@ -4,6 +4,16 @@ This document lists features that the voidful installer does **not** currently s
 
 ## Unsupported Features
 
+### Reuse Mode
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| **REUSE on `/`** | ❌ Not supported | `--reuse "yes"` is forbidden on the root partition (validate_config check 12): the clone is a `tar` merge and would leave stale files on a reused `/`. |
+| **Swapping in REUSE** | ❌ Not supported | Swap is never `REUSE` — it is always cleared in place (`wipefs -a`) and re-created (`mkswap`). The hibernation blob is intentionally not preserved; re-create it on the installed system with `sudo ./post_install.sh suspend_hibernate`. |
+| **Changing the LUKS passphrase on a REUSE container** | ❌ Not supported | The container must already be openable with the provided credentials (`LUKS_PASSPHRASE` and/or `LUKS_KEYFILE`); a wrong key is a hard error before any disk write. The installer never runs `luksChangeKey` (a keyfile can be added to a second slot via `LUKS_KEYFILE`). |
+| **1:1 positional mapping** | ⚠️ Constraint | The configured partition list (including any code-appended swap) must match the on-disk partition count; boot-mode reconciliation is skipped in reuse mode, so a UEFI base's ESP must be listed even on BIOS (it is mapped but unused at boot). |
+| **Swap position** | ⚠️ Constraint | With `SWAP_TYPE="partition"`, the swap partition is appended to the end of the configured list, so it maps onto the **last** on-disk partition — base and case `SWAP_TYPE` must agree (`partition` base needs a `partition` case, and vice versa). A base with no swap partition requires `SWAP_TYPE="file"` or `none` in the case config. |
+
 ### Disk Layout
 
 | Feature | Status | Notes |

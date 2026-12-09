@@ -46,6 +46,10 @@ BOOTLOADER="grub"
 DRY_RUN=false
 TEST_MODE=false
 REINSTALL=false
+# REUSE_MODE is derived by config validation from REUSE partition
+# declarations: true when any partition declares --reuse "yes".
+# The pre-install unmount gate consumes it.
+REUSE_MODE=false
 
 # ---------------------------------------------------------------------------
 # Global cleanup state
@@ -289,18 +293,56 @@ stage_config() {
     log_success "Configuration loaded and validated"
 }
 
+# _mapper_belongs_to_disk()
+#
+# Mapper-ownership test: a luks-* mapper belongs to the disk if EITHER its
+# resolved backing path (readlink -f) starts with the disk name, OR
+# `lsblk -lno NAME,PKNAME` lists the mapper as a child of one of the
+# disk's partitions (PKNAME <disk-base><n>). The `--list` (-l) flag is
+# required: without it, lsblk prints a tree-decorated representation and
+# the flat NAME/PKNAME columns do not align to field 1. The lsblk check
+# is the one that actually matches in practice: under eudev
+# /dev/mapper/luks-* is a symlink to the dm-N node, so the path prefix
+# alone would silently miss.
+#
+# Args: $1 = disk device (e.g., /dev/sda), $2 = mapper name (e.g., luks-root)
+# Returns: 0 if the mapper belongs to the disk, 1 otherwise
+# ---------------------------------------------------------------------------
+_mapper_belongs_to_disk() {
+    local disk="${1:?_mapper_belongs_to_disk: disk device required}"
+    local mapper="${2:?_mapper_belongs_to_disk: mapper name required}"
+    local disk_base dev_src backing
+    disk_base=$(basename "${disk}")
+    dev_src=$(readlink -f "/dev/mapper/${mapper}" 2>/dev/null || true)
+    # `|| true`: a non-zero lsblk exit (e.g. libudev unavailable) must not
+    # abort the installer under `set -euo pipefail`; best-effort, like the
+    # rest of the pre-install unmount.
+    backing=$(lsblk -lno NAME,PKNAME 2>/dev/null | awk -v m="${mapper}" '$1 == m {print $2; exit}' || true)
+    if [[ -n "${dev_src}" && "${dev_src}" == "${disk}"* ]]; then
+        return 0
+    fi
+    if [[ -n "${backing}" && "${backing}" == "${disk_base}"* ]]; then
+        return 0
+    fi
+    return 1
+}
+
 # _pre_install_unmount()
 #
-# Pre-install safety for --reinstall: unmount existing partitions and
-# close LUKS mappers on the target disk before partitioning.
-# This ensures wipe_and_partition() can operate on a disk that may
-# already have an existing installation mounted.
+# Pre-install safety for --reinstall and Reuse Mode: unmount existing
+# partitions and LUKS sub-device mounts, then close LUKS mappers on the
+# target disk before partitioning. This ensures wipe_and_partition() can
+# operate on a disk that may already have an existing installation
+# mounted. Sub-device mounts must go before the mapper close: a mounted
+# sub-device makes the close fail ("device is busy") and the subsequent
+# `cryptsetup open` fail ("Device already exists").
 #
 # Args: $1 = disk device (e.g., /dev/sda)
 # ---------------------------------------------------------------------------
 _pre_install_unmount() {
     local disk="${1:?_pre_install_unmount: disk device required}"
-    local part dev_src
+    local part mp mps mapper
+    local mapper_dir="/dev/mapper"
 
     # Step 1: Detect and unmount any existing partitions on this disk
     local parts_to_unmount
@@ -316,20 +358,49 @@ _pre_install_unmount() {
         done
     fi
 
-    # Step 2: Close any existing LUKS mappers for this disk
-    local mapper_dir="/dev/mapper"
+    # Step 2: Unmount LUKS sub-device mounts on this disk BEFORE the mapper
+    # close below. Step 1 only matches raw partition devices; a mapper
+    # sub-device left mounted (e.g. /dev/mapper/luks-root) makes the close
+    # fail with "device is busy" (silently, best-effort) and the subsequent
+    # `cryptsetup open` fail with "Device already exists". Mounts are
+    # unmounted deepest-first ACROSS ALL owned mappers (nested mount points
+    # before their parents — reverse lexicographic order, same logic as
+    # _teardown()): a child mount can sit under a mount of a DIFFERENT
+    # mapper (e.g. /home on luks-home under / on luks-root), so sorting per
+    # mapper would leave the parent busy.
+    mps=""
     if [[ -d "${mapper_dir}" ]]; then
         for mapper in "${mapper_dir}"/luks-*; do
             [[ -e "${mapper}" ]] || continue
-            dev_src=$(readlink -f "${mapper}" 2>/dev/null || true)
-            if [[ -n "${dev_src}" && "${dev_src}" == "${disk}"* ]]; then
+            if _mapper_belongs_to_disk "${disk}" "$(basename "${mapper}")"; then
+                # /proc/mounts field 1 is the full device path (/dev/mapper/<name>),
+                # not the bare mapper name — match ${mapper} verbatim.
+                mps+="$(awk -v m="${mapper}" '$1 == m {print $2}' /proc/mounts 2>/dev/null)"
+                mps+=$'\n'
+            fi
+        done
+    fi
+    while IFS= read -r mp; do
+        [[ -n "${mp}" ]] || continue
+        log_info "  Unmounting LUKS sub-device mount ${mp}..."
+        if ! umount -f "${mp}" 2>/dev/null; then
+            log_warn "  Failed to unmount ${mp}"
+        fi
+    done <<< "$(printf '%s\n' "${mps}" | sort -r)"
+
+    # Step 3: Close any existing LUKS mappers for this disk (best-effort;
+    # ownership test in _mapper_belongs_to_disk)
+    if [[ -d "${mapper_dir}" ]]; then
+        for mapper in "${mapper_dir}"/luks-*; do
+            [[ -e "${mapper}" ]] || continue
+            if _mapper_belongs_to_disk "${disk}" "$(basename "${mapper}")"; then
                 log_warn "  Closing existing LUKS mapper: $(basename "${mapper}")"
                 cryptsetup close "$(basename "${mapper}")" 2>/dev/null || true
             fi
         done
     fi
 
-    # Step 3: Deactivate any swap partitions on this disk
+    # Step 4: Deactivate any swap partitions on this disk
     local swap_parts
     swap_parts=$(swapon --show name | grep "^${disk}" | awk '{print $1}' || true)
     if [[ -n "${swap_parts}" ]]; then
@@ -353,29 +424,47 @@ stage_partition() {
     # shellcheck source=lib/partitioning.sh
     source "$(dirname "${BASH_SOURCE[0]}")/lib/partitioning.sh"
 
-    # Reinstall mode: unmount existing partitions before partitioning
-    if [[ "${REINSTALL}" == "true" ]]; then
-        log_warn "Reinstall mode: unmounting existing partitions on ${TARGET_DISK}..."
+    # Reinstall Mode and Reuse Mode both unmount existing
+    # state on the disk (partitions, LUKS sub-device mounts, LUKS mappers)
+    # before this stage writes to it. REUSE_MODE is derived by config
+    # validation when a REUSE partition is declared (see
+    # .scratch/reuse-partitions/spec.md).
+    if [[ "${REINSTALL}" == "true" || "${REUSE_MODE}" == "true" ]]; then
+        if [[ "${REUSE_MODE}" == "true" ]]; then
+            log_warn "Reuse mode: unmounting existing state on ${TARGET_DISK}..."
+        else
+            log_warn "Reinstall mode: unmounting existing partitions on ${TARGET_DISK}..."
+        fi
         _pre_install_unmount "${TARGET_DISK}"
     fi
 
-    # Reconcile the partition layout with the hardware-detected boot mode.
-    # Hardware detection prevails over config: drop partitions the firmware
-    # cannot use (e.g. an EFI System Partition on BIOS hardware).
-    _reconcile_partitions_for_boot_mode
+    if [[ "${REUSE_MODE}" == "true" ]]; then
+        # Reuse mode: the disk keeps its existing partition table. Map the
+        # configured partitions onto the on-disk partitions and
+        # identity-verify every REUSE partition before any write (count +
+        # fs + serial; see lib/partitioning.sh). Non-REUSE partitions are
+        # cleared in place and reformatted by the format routines below —
+        # no sfdisk, no re-partitioning.
+        map_partitions_for_reuse "${TARGET_DISK}"
+    else
+        # Reconcile the partition layout with the hardware-detected boot mode.
+        # Hardware detection prevails over config: drop partitions the firmware
+        # cannot use (e.g. an EFI System Partition on BIOS hardware).
+        _reconcile_partitions_for_boot_mode
 
-    # Adjust partition sizes for swap (root partition may need explicit size)
-    _adjust_partition_sizes_for_swap
+        # Adjust partition sizes for swap (root partition may need explicit size)
+        _adjust_partition_sizes_for_swap
 
-    # Build sfdisk input (no subshell — sets PARTITION_LAYOUT_TEXT directly)
-    build_sfdisk_input
-    log_info "Generated partition layout:"
-    echo "${PARTITION_LAYOUT_TEXT}" | while IFS= read -r line; do
-        log_info "  ${line}"
-    done
+        # Build sfdisk input (no subshell — sets PARTITION_LAYOUT_TEXT directly)
+        build_sfdisk_input
+        log_info "Generated partition layout:"
+        echo "${PARTITION_LAYOUT_TEXT}" | while IFS= read -r line; do
+            log_info "  ${line}"
+        done
 
-    # Wipe and partition
-    wipe_and_partition "${TARGET_DISK}"
+        # Wipe and partition
+        wipe_and_partition "${TARGET_DISK}"
+    fi
 
     # Format LUKS partitions (creates LUKS header)
     format_luks_partitions
@@ -628,11 +717,31 @@ stage_end_action() {
 }
 
 # ---------------------------------------------------------------------------
+# _append_swap_partition()
+# ---------------------------------------------------------------------------
+# Appends the code-appended swap partition (SWAP_TYPE="partition") to the
+# partition arrays. The SWAP_TYPE/SWAP_SIZE guard stays at the call sites.
+# Used by main() (before stage_partition) and by run_test_mode()'s reuse
+# branch, which exits before main() runs it — one implementation so the
+# five appends cannot drift. The swap is never REUSE: PART_REUSE/PART_UUIDS
+# stay one entry shorter and consumers resolve the appended swap to
+# non-REUSE via their :-no / (empty) defaults (documented mechanism).
+#
+# Args: none (reads SWAP_SIZE)
+_append_swap_partition() {
+    PART_MOUNTS+=("/swap")
+    PART_SIZES+=("${SWAP_SIZE}")
+    PART_FS+=("linux-swap")
+    PART_LUKS+=("no")
+    PART_SUBVOLS+=("")
+}
+
+# ---------------------------------------------------------------------------
 # Test mode
 # ---------------------------------------------------------------------------
 run_test_mode() {
     log_info "=== TEST MODE ==="
-    log_info "Generating installation plan without performing any operations..."
+    log_info "Generating installation plan without performing any operations (exception: in reuse mode, REUSE+LUKS containers are opened for inner-fs verification — a reversible device-mapper state change, no disk writes)..."
     echo ""
 
     # Source hardware module for boot mode detection
@@ -671,30 +780,56 @@ run_test_mode() {
 
     PARTITION_PREFIX="${PARTITION_PREFIX:-}"
 
-    # Mirror the real pipeline (stage_partition): reconcile the layout with the
-    # detected boot mode (drop firmware-incompatible partitions, e.g. /boot/efi
-    # on BIOS) and adjust sizes for swap, so the plan reflects what will
-    # actually be partitioned.
-    BOOT_MODE="${boot_mode}"
-    _reconcile_partitions_for_boot_mode
-    _adjust_partition_sizes_for_swap
-
-    local layout
-    layout=$(build_sfdisk_input 2>/dev/null || echo "  [config not loaded]")
-    echo "Partition layout:"
-    echo "${layout}"
-    echo ""
-
-    # Show mount plan
-    log_info "Mount plan:"
-    local num_partitions="${#PART_MOUNTS[@]}"
-    for ((i = 0; i < num_partitions; i++)); do
-        log_info "  ${PART_MOUNTS[$i]} -> ${PART_FS[$i]}"
-        if [[ "${PART_LUKS[$i]}" == "yes" ]]; then
-            log_info "    [LUKS encrypted]"
+    # Reuse detection: the same helper validate_config check 13 uses
+    # (lib/config.sh, sourced above) — one implementation of the flag.
+    if _any_partition_reuse; then
+        # Reuse branch: validate the config (hard exit 1 on failure) and run
+        # the mapping with the full per-row report table — REUSE+LUKS
+        # containers are opened (reversible, no disk writes) so the inner
+        # filesystem is verified, same as the production run. No layout
+        # generation: the disk keeps its existing partition table, so there
+        # is nothing to generate.
+        BOOT_MODE="${boot_mode}"
+        if ! validate_config; then
+            log_error "Configuration validation failed"
+            exit 1
         fi
-    done
-    echo ""
+        # Mirror main()'s swap append (test mode exits before main() runs it)
+        # so the mapping's strict count includes the code-appended swap.
+        if [[ "${SWAP_TYPE:-}" == "partition" && -n "${SWAP_SIZE:-}" ]]; then
+            _append_swap_partition
+        fi
+        log_info "Partition mapping plan (reuse mode; no writes, REUSE+LUKS containers opened for inner-fs verification):"
+        if ! map_partitions_for_reuse "${TARGET_DISK}" report; then
+            log_error "Partition mapping validation failed — see table above"
+            exit 1
+        fi
+    else
+        # Mirror the real pipeline (stage_partition): reconcile the layout with the
+        # detected boot mode (drop firmware-incompatible partitions, e.g. /boot/efi
+        # on BIOS) and adjust sizes for swap, so the plan reflects what will
+        # actually be partitioned.
+        BOOT_MODE="${boot_mode}"
+        _reconcile_partitions_for_boot_mode
+        _adjust_partition_sizes_for_swap
+
+        local layout
+        layout=$(build_sfdisk_input 2>/dev/null || echo "  [config not loaded]")
+        echo "Partition layout:"
+        echo "${layout}"
+        echo ""
+
+        # Show mount plan
+        log_info "Mount plan:"
+        local num_partitions="${#PART_MOUNTS[@]}"
+        for ((i = 0; i < num_partitions; i++)); do
+            log_info "  ${PART_MOUNTS[$i]} -> ${PART_FS[$i]}"
+            if [[ "${PART_LUKS[$i]}" == "yes" ]]; then
+                log_info "    [LUKS encrypted]"
+            fi
+        done
+        echo ""
+    fi
 
     # Show clone command
     log_info "Clone command: tar --one-file-system --xattrs --xattrs-include='*' / -> ${TARGET_DIR}"
@@ -809,11 +944,7 @@ main() {
     stage_preflight
     # Inject swap partition if configured
     if [[ "${SWAP_TYPE:-}" == "partition" && -n "${SWAP_SIZE:-}" ]]; then
-        PART_MOUNTS+=("/swap")
-        PART_SIZES+=("${SWAP_SIZE}")
-        PART_FS+=("linux-swap")
-        PART_LUKS+=("no")
-        PART_SUBVOLS+=("")
+        _append_swap_partition
         log_info "Swap partition: ${SWAP_SIZE} (type=linux-swap)"
     fi
 

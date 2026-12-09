@@ -21,6 +21,17 @@ if [[ ! -v PART_MOUNTS ]]; then
     declare -g -a PART_FS=()
     declare -g -a PART_LUKS=()
     declare -g -a PART_SUBVOLS=()  # Btrfs subvolume name (e.g., @, @home), empty if not btrfs
+    declare -g -a PART_REUSE=()   # "yes"/"no" per partition — Reuse Mode flag
+    declare -g -a PART_UUIDS=()   # identity token per partition (empty if not REUSE)
+fi
+
+# REUSE_MODE is derived in validate_config() (check 13): "true" when any
+# partition declares --reuse "yes", consumed downstream (pre-install unmount
+# gate, partitioning stage). Default "false" when this module is sourced
+# standalone (e.g., in the offline validation seam); when sourced from
+# install.sh the global already exists and is left as-is.
+if [[ ! -v REUSE_MODE ]]; then
+    declare -g REUSE_MODE="false"
 fi
 
 # ---------------------------------------------------------------------------
@@ -34,12 +45,17 @@ fi
 #   --fs <type>      Filesystem type (required, e.g., ext4, btrfs, vfat)
 #   --luks <yes|no>  Whether to encrypt with LUKS (default: no)
 #   --subvol <name>  Btrfs subvolume name (e.g., @, @home) — only for btrfs
+#   --reuse <yes|no> Reuse the existing partition (default: no; never for /)
+#   --uuid <token>   Identity token of the partition to reuse (required when
+#                    --reuse "yes"): a 32-hex serial, a 36-char dashed UUID,
+#                    or a 4-4-hex volume serial
 #
 # Usage in config files:
 #   define_partition --mount "/" --size "" --fs "ext4" --luks "no"
 #   define_partition --mount "/boot/efi" --size "+100M" --fs "vfat" --luks "no"
 #   define_partition --mount "/" --size "" --fs "btrfs" --luks "yes" --subvol "@"
 #   define_partition --mount "/home" --size "" --fs "btrfs" --luks "yes" --subvol "@home"
+#   define_partition --mount "/home" --size "" --fs "ext4" --luks "no" --reuse "yes" --uuid "123e4567-e89b-12d3-a456-426614174000"
 
 define_partition() {
     local mount_point=""
@@ -47,6 +63,8 @@ define_partition() {
     local fs_type=""
     local luks="no"
     local subvol=""
+    local reuse="no"
+    local uuid=""
     local key
 
     while [ $# -gt 0 ]; do
@@ -92,6 +110,22 @@ define_partition() {
                 subvol="${2}"
                 shift 2
                 ;;
+            --reuse)
+                if [ $# -lt 2 ]; then
+                    log_error "define_partition: --reuse requires a value"
+                    return 1
+                fi
+                reuse="${2}"
+                shift 2
+                ;;
+            --uuid)
+                if [ $# -lt 2 ]; then
+                    log_error "define_partition: --uuid requires a value"
+                    return 1
+                fi
+                uuid="${2}"
+                shift 2
+                ;;
             *)
                 log_error "define_partition: unknown parameter '${key}'"
                 return 1
@@ -116,12 +150,56 @@ define_partition() {
         return 1
     fi
 
+    # Validate reuse value (token format is checked in validate_config; the
+    # token value is never checked against the disk here — only at mapping
+    # time, after the unmount gate)
+    if [ "${reuse}" != "yes" ] && [ "${reuse}" != "no" ]; then
+        log_error "define_partition: --reuse must be 'yes' or 'no', got '${reuse}'"
+        return 1
+    fi
+
     # Append to parallel arrays
     PART_MOUNTS+=("${mount_point}")
     PART_SIZES+=("${size}")
     PART_FS+=("${fs_type}")
     PART_LUKS+=("${luks}")
     PART_SUBVOLS+=("${subvol}")
+    PART_REUSE+=("${reuse}")
+    PART_UUIDS+=("${uuid}")
+}
+
+# _check_array_length <array-name> <array-length>
+# Compares a partition array's length against PART_MOUNTS (the reference)
+# and logs an inconsistency error.
+# Returns:
+#   0 when the lengths match
+#   1 on mismatch (error already logged)
+_check_array_length() {
+    local arr_name="$1"
+    local arr_len="$2"
+
+    if [ "${arr_len}" -ne "${#PART_MOUNTS[@]}" ]; then
+        log_error "Partition arrays have inconsistent lengths: PART_MOUNTS(${#PART_MOUNTS[@]}), ${arr_name}(${arr_len})"
+        return 1
+    fi
+    return 0
+}
+
+# _any_partition_reuse()
+#
+# Exit 0 when any PART_REUSE entry is "yes", exit 1 otherwise. Shared by
+# validate_config check 13 (REUSE_MODE derivation) and install.sh's test-mode
+# reuse detection, so both resolve the flag identically (one implementation).
+#
+# Args: none (reads the global PART_REUSE array, declared at module top)
+_any_partition_reuse() {
+    local r
+    for ((r = 0; r < ${#PART_REUSE[@]}; r++)); do
+        if [[ "${PART_REUSE[r]}" == "yes" ]]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -130,17 +208,32 @@ define_partition() {
 # Validates the partition arrays and global configuration for consistency.
 #
 # Checks performed:
-#   1. Array length consistency (all four arrays must be equal length)
+#   1. Array length consistency (PART_MOUNTS vs PART_SIZES, PART_FS,
+#      PART_LUKS, PART_REUSE, PART_UUIDS must all be equal length)
 #   2. Filesystem type validity (ext4, btrfs, vfat, xfs)
 #   3. Partition size format (positive integer with optional + prefix and
-#      M/G/T suffix, or empty for remaining)
-#   4. Only the last partition may have empty size (remaining space)
+#      M/G/T suffix, or empty for remaining) — skipped in REUSE_MODE
+#   4. Only the last partition may have empty size (remaining space) —
+#      skipped in REUSE_MODE (--size is accepted but ignored there)
 #   5. LUKS credential presence (LUKS_PASSPHRASE or LUKS_KEYFILE if any
-#      partition has --luks "yes")
+#      partition has --luks "yes"; REUSE + LUKS is subject to this check)
 #   6. Root partition exists (at least one --mount "/")
 #   7. UEFI requires EFI System Partition (vfat at /boot/efi)
 #   8. LUKS requires BOTH /boot/efi (UEFI) AND /boot (kernel/initramfs)
 #      — GRUB must read kernel/initramfs from unencrypted /boot
+#   9. SWAP_TYPE (partition|file|none) and SWAP_SIZE (integer + M/G) format
+#  10. SWAP_TYPE="file" warnings (btrfs CoW interaction; ext4 data=journal)
+#  11. TIMEZONE must exist under /usr/share/zoneinfo
+#   12. REUSE on the root partition is forbidden (the clone is a tar merge;
+#       a reused / would leave stale files)
+#   13. REUSE_MODE derivation — "true" when any partition declares
+#       --reuse "yes"; single branch flag consumed downstream
+#   14. --uuid is required on REUSE partitions (identity token verified
+#       before any write)
+#   15. --uuid is only valid with --reuse "yes"
+#   16. --uuid token format (32-hex serial, 36-char dashed UUID, or 4-4-hex
+#       volume serial); the token value is NOT checked against the disk
+#       here — only at mapping time, after the unmount gate
 #
 # Returns:
 #   0 on valid configuration
@@ -154,6 +247,8 @@ validate_config() {
     local size
     local fs_type
     local luks
+    local reuse
+    local uuid
     local has_luks_partition="no"
     local has_root_partition="no"
     local has_efi_partition="no"
@@ -165,18 +260,23 @@ validate_config() {
     # -----------------------------------------------------------------------
     array_len=${#PART_MOUNTS[@]}
 
-    if [ "${#PART_SIZES[@]}" -ne "${array_len}" ]; then
-        log_error "Partition arrays have inconsistent lengths: PART_MOUNTS(${array_len}), PART_SIZES(${#PART_SIZES[@]})"
+    if ! _check_array_length "PART_SIZES" "${#PART_SIZES[@]}"; then
         ((error_count++))
     fi
 
-    if [ "${#PART_FS[@]}" -ne "${array_len}" ]; then
-        log_error "Partition arrays have inconsistent lengths: PART_MOUNTS(${array_len}), PART_FS(${#PART_FS[@]})"
+    if ! _check_array_length "PART_FS" "${#PART_FS[@]}"; then
         ((error_count++))
     fi
 
-    if [ "${#PART_LUKS[@]}" -ne "${array_len}" ]; then
-        log_error "Partition arrays have inconsistent lengths: PART_MOUNTS(${array_len}), PART_LUKS(${#PART_LUKS[@]})"
+    if ! _check_array_length "PART_LUKS" "${#PART_LUKS[@]}"; then
+        ((error_count++))
+    fi
+
+    if ! _check_array_length "PART_REUSE" "${#PART_REUSE[@]}"; then
+        ((error_count++))
+    fi
+
+    if ! _check_array_length "PART_UUIDS" "${#PART_UUIDS[@]}"; then
         ((error_count++))
     fi
 
@@ -192,13 +292,28 @@ validate_config() {
     fi
 
     # -----------------------------------------------------------------------
-    # Check 2-4: Iterate over partitions for fs, size, luks, root, efi checks
+    # Check 13: REUSE_MODE derivation (pre-pass)
+    # True when any partition declares --reuse "yes". Computed before the
+    # per-partition loop so the size checks (3-4) can be skipped in
+    # REUSE_MODE. Single branch flag, consumed downstream; shared with
+    # install.sh test mode via `_any_partition_reuse`.
+    # -----------------------------------------------------------------------
+    REUSE_MODE="false"
+    if _any_partition_reuse; then
+        REUSE_MODE="true"
+    fi
+
+    # -----------------------------------------------------------------------
+    # Check 2-4, 12, 14-16: Iterate over partitions for fs, size, luks,
+    # root, efi, reuse checks
     # -----------------------------------------------------------------------
     for ((i = 0; i < array_len; i++)); do
         mount_point="${PART_MOUNTS[i]}"
         size="${PART_SIZES[i]}"
         fs_type="${PART_FS[i]}"
         luks="${PART_LUKS[i]}"
+        reuse="${PART_REUSE[i]}"
+        uuid="${PART_UUIDS[i]}"
 
         # Check 2: Filesystem type validity
         case "${fs_type}" in
@@ -215,17 +330,54 @@ validate_config() {
                 ;;
         esac
 
-        # Check 3: Partition size format
-        if [ -n "${size}" ]; then
-            # Size must be: optional +, positive integer, optional M/G/T suffix
-            if ! echo "${size}" | grep -qE '^\+[0-9]+[MGT]$|^[0-9]+[MGT]$'; then
-                log_error "Partition ${i} (mount: ${mount_point}): invalid size '${size}' — must be a positive integer with optional + prefix and M/G/T suffix (e.g., 100M, +4G, 1T), or empty for remaining space"
-                ((error_count++))
+        # Check 3-4: Partition size format / empty-size position.
+        # Skipped in REUSE_MODE: --size is accepted but ignored, and a
+        # REUSE partition keeps its existing on-disk layout, so neither the
+        # size format nor the empty-size position is validated.
+        if [ "${REUSE_MODE}" != "true" ]; then
+            # Check 3: Partition size format
+            if [ -n "${size}" ]; then
+                # Size must be: optional +, positive integer, optional M/G/T suffix
+                if ! echo "${size}" | grep -qE '^\+[0-9]+[MGT]$|^[0-9]+[MGT]$'; then
+                    log_error "Partition ${i} (mount: ${mount_point}): invalid size '${size}' — must be a positive integer with optional + prefix and M/G/T suffix (e.g., 100M, +4G, 1T), or empty for remaining space"
+                    ((error_count++))
+                fi
+            else
+                # Check 4: Only the last partition may have empty size
+                if [ "${i}" -ne $((array_len - 1)) ]; then
+                    log_error "Partition ${i} (mount: ${mount_point}): only the last partition may have empty size (remaining space), but size is empty here"
+                    ((error_count++))
+                fi
             fi
-        else
-            # Check 4: Only the last partition may have empty size
-            if [ "${i}" -ne $((array_len - 1)) ]; then
-                log_error "Partition ${i} (mount: ${mount_point}): only the last partition may have empty size (remaining space), but size is empty here"
+        fi
+
+        # Check 12: REUSE on the root partition is forbidden. The clone is a
+        # tar merge onto the existing /; a reused / would leave stale files
+        # from the old system.
+        if [ "${reuse}" = "yes" ] && [ "${mount_point}" = "/" ]; then
+            log_error "Partition ${i} (mount: ${mount_point}): --reuse 'yes' is forbidden on the root partition — the clone is a tar merge and would leave stale files on a reused /"
+            ((error_count++))
+        fi
+
+        # Check 14: --uuid is required on REUSE partitions (identity token
+        # verified before any write)
+        if [ "${reuse}" = "yes" ] && [ -z "${uuid}" ]; then
+            log_error "Partition ${i} (mount: ${mount_point}): --uuid is required on REUSE partitions (identity token verified before any write)"
+            ((error_count++))
+        fi
+
+        # Check 15: --uuid is only valid with --reuse "yes"
+        if [ "${reuse}" != "yes" ] && [ -n "${uuid}" ]; then
+            log_error "Partition ${i} (mount: ${mount_point}): --uuid is only valid with --reuse 'yes'"
+            ((error_count++))
+        fi
+
+        # Check 16: --uuid token format (32-hex serial, 36-char dashed UUID,
+        # or 4-4-hex volume serial). The token value is NOT verified against
+        # the disk here — only at mapping time, after the unmount gate.
+        if [ "${reuse}" = "yes" ] && [ -n "${uuid}" ]; then
+            if ! echo "${uuid}" | grep -qE '^[0-9A-Fa-f]{32}$|^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$|^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$'; then
+                log_error "Partition ${i} (mount: ${mount_point}): invalid --uuid token '${uuid}' — must be a 32-hex serial, a 36-char dashed UUID, or a 4-4-hex volume serial"
                 ((error_count++))
             fi
         fi

@@ -18,8 +18,8 @@ The installer accepts command-line arguments to override configuration values an
 | `--end-action ACTION` | Post-install action | `END_ACTION` (default: `shutdown`) |
 | `--bootloader LOADER` | Bootloader to install (`grub` or `none`) | `BOOTLOADER` (default: `grub`) |
 | `--dry-run` | Validate config and exit without installing | N/A (no root required; runs before pre-flight) |
-| `--test-mode` | Generate full operational plan without performing operations | N/A |
-| `--reinstall` | Reinstall over existing installation (unmounts partitions and LUKS mappers first) | N/A |
+| `--test-mode` | Generate full operational plan without performing operations (one reversible exception: `REUSE`+LUKS containers may be opened for identity verification — device-mapper state only, no disk writes; `docs/luks.md`) | N/A |
+| `--reinstall` | Reinstall over existing installation (unmounts existing partitions, LUKS sub-device mounts, and LUKS mappers first, and swaps off the target's swap) | N/A |
 | `--verbose` | Enable debug-level logging | `LOG_LEVEL` (set to `debug`; default: `info`) |
 | `--help` | Show help message | N/A |
 | `--version` | Show version | N/A |
@@ -126,8 +126,10 @@ When `--reinstall` is specified, the installer performs pre-installation cleanup
 ### What it does:
 
 1. **Unmounts existing partitions** — Scans for any partitions on the target disk that are currently mounted and unmounts them
-2. **Closes LUKS mappers** — Detects and closes any open LUKS mapper devices (`/dev/mapper/luks-*`) that point to the target disk
-3. **Continues normal pipeline** — After cleanup, proceeds with `wipefs`, `sfdisk`, formatting, cloning, and chroot configuration
+2. **Unmounts LUKS sub-device mounts** — Unmounts every mount point that sits on a LUKS mapper belonging to the target disk, **deepest-first** (nested mount points before their parents), *before* the mapper close below — closing a mapper that still has mounted subvolumes would fail with "device is busy", leaving the mapper name allocated so a later `cryptsetup open` fails with "Device already exists"
+3. **Closes LUKS mappers** — Detects and closes any open LUKS mapper devices (`/dev/mapper/luks-*`) that belong to the target disk. Ownership is established if the mapper's resolved backing path starts with the disk name **or** `lsblk -lno NAME,PKNAME` shows the mapper as a child of one of the disk's partitions (PKNAME `<disk-base><n>`; the `--list` (`-l`) flag is required — without it the tree-decorated output breaks the flat columns); the `lsblk` check is required because under eudev the mapper path resolves to the `dm-*` node, not the backing partition, so the path prefix alone would silently miss
+4. **Swaps off the target's swap** — Any active swap backed by the target disk's partitions is deactivated
+5. **Continues normal pipeline** — After cleanup, proceeds with `wipefs`, `sfdisk`, formatting, cloning, and chroot configuration
 
 ### Safety:
 

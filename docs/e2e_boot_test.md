@@ -89,11 +89,11 @@ sudo ./tests/qemu_boot_test.sh --iso /path/to/iso --config configs/example-uefi.
 2. **Phase 2 — Boot verification** (on by default; `--skip-verify-boot` skips it):
    - Powers off the live-ISO session (graceful ACPI shutdown, `domstate` polling every 5s up to 120s; forced `virsh destroy` fallback if the guest ignores the shutdown)
    - BIOS: the domain is **recreated** (undefine without `--remove-all-storage` + fresh `virsh define` + start) with disk-first XML, an explicit `<driver type='qcow2'/>` (without it, QEMU reads the file as a raw image and SeaBIOS reports "not a bootable disk"), and the tcp serial console; no ISO cdrom. UEFI: if the domain XML lists the ISO cdrom first, removes the cdrom boot entry and the cdrom disk device, then redefines the domain (belt-and-braces: also re-wires the tcp serial)
-   - **Before** starting the domain: starts the serial console protocol in a background subshell (`_run_console_protocol` → `tests/vmconsole.sh`): attaches to the tcp serial (≤60s retry covers the power gap), then — in **LUKS mode** (`LUKS_PASSPHRASE` set) — races the dracut passphrase prompt against the GRUB menu and answers whichever appears first: in the normal case (the installed GRUB is VGA-only, so the menu never reaches the serial) the prompt wins and `LUKS_PASSPHRASE` is sent on its FIRST appearance; in non-LUKS mode it wakes the GRUB menu with Enter; this is what lets a LUKS cold boot reach the network without manual intervention. Every console byte is appended to the transcript (`/tmp/voidful-console-<vm>.log`)
+   - **Before** starting the domain: starts the serial console protocol in a background subshell (`_run_console_protocol` → `tests/vmconsole.sh`): attaches to the tcp serial (≤60s retry covers the power gap), then — when `LUKS_PASSPHRASE` is set (regardless of keyfile) — races the dracut passphrase prompt against the GRUB menu and answers whichever appears first: in the normal case (the installed GRUB is VGA-only, so the menu never reaches the serial) the prompt wins and `LUKS_PASSPHRASE` is sent on its FIRST appearance; in non-LUKS mode it wakes the GRUB menu with Enter; this is what lets a LUKS cold boot reach the network without manual intervention. In **keyfile (combined) mode** (`LUKS_KEYFILE` set alongside `LUKS_PASSPHRASE`), the passphrase is also fed at the boot prompt — the user keyfile is not in the initramfs, so the initial boot still prompts (once per LUKS device); the keyfile is used by the runtime (post-boot) crypttab mount (`docs/luks.md`). Every console byte is appended to the transcript (`/tmp/voidful-console-<vm>.log`)
    - Boots the installed system (BIOS: the recreated domain; UEFI: existing domain started — OVMF NVRAM remembers the boot entry)
    - Waits for the guest IP (30 × 5s; 120 × 5s in LUKS mode — a LUKS cold boot takes several minutes. Each poll runs `_detect_guest_ip`, which takes the `virsh domifaddr` lease rows as candidates and accepts one only if it answers a ping **and** the host ARP resolves it to the domain's MAC — the `domifaddr` MAC column alone is not a liveness signal: libvirt prints the domain MAC even for a stale lease row of the domain's own tap, while the row for the guest's actual current lease can show a `-` MAC)
    - Waits for SSH with the installed-system credentials (12 × 10s, re-polling the IP each iteration so a changed lease is followed)
-   - **LUKS single-prompt assertion** (`_collect_console_protocol`): reaps the background protocol, counts the `Enter passphrase` lines in the transcript, and fails unless the count is exactly 1 (single-prompt mode, see `docs/luks.md`); in LUKS mode it also fails when the transcript contains `Illegal number` — the dash error `cryptroot-ask` prints when the `rd.luks.*` cmdline is duplicated (an initramfs-baked cmdline on top of the GRUB one, `docs/luks.md`)
+   - **LUKS prompt-count assertion** (`_collect_console_protocol`): reaps the background protocol, counts the `Enter passphrase` lines in the transcript; **passphrase-only mode** fails unless the count is exactly 1 (answered by the console feeder); **keyfile (combined) mode** fails unless the count is exactly 1 (answered by the console feeder — the user keyfile is not in the initramfs, so boot still prompts; the keyfile is exercised by the post-boot crypttab mount); both modes also fail when the transcript contains `Illegal number` — the dash error `cryptroot-ask` prints when the `rd.luks.*` cmdline is duplicated (an initramfs-baked cmdline on top of the GRUB one, `docs/luks.md`)
    - Runs `tests/verify_installed_system.sh` inside the installed system and reports findings
 
 **Reinstall mode (`--reinstall`)**
@@ -120,7 +120,7 @@ Reinstall mode reuses the running VM: no disk recreation, no ISO boot. The insta
 | `--iso FILE` | Path to Void Linux live ISO | *(required unless `--reinstall`)* |
 | `--config FILE` | Installer configuration template | `configs/example-uefi.conf` |
 | `--reinstall` | Skip VM setup, re-run installer on existing VM (passes `--reinstall` to the installer) |
-| `--verify-only` | Fast re-test: reboot the existing installed VM (hard `virsh reset`) and verify it boots through the serial console gate (GRUB menu, LUKS prompt) before the bounded network/SSH phase; LUKS mode asserts exactly one passphrase prompt. No ISO boot, no install | off |
+| `--verify-only` | Fast re-test: reboot the existing installed VM (hard `virsh reset`) and verify it boots through the serial console gate (GRUB menu, LUKS prompt) before the bounded network/SSH phase; LUKS mode asserts the prompt count (passphrase-only: exactly 1, answered; keyfile (combined): exactly 1, answered — the user keyfile is not in the initramfs, so boot still prompts). No ISO boot, no install | off |
 | `--destroy-vm` | Destroy VM + root disk at the end, only if the install succeeded | off |
 | `--cpu-arch ARCH` | `x86_64` or `i686` | `x86_64` |
 | `--firmware FW` | `uefi` or `bios` | `uefi` |
@@ -384,6 +384,114 @@ sudo ./tests/qemu_suspend_hibernate_test.sh
 | `0` | All S4 criteria passed for all cycles (S3 failures are counted + reported, not gating) |
 | `1` | Preflight / pre-cycle / environment failure |
 | `2` | One or more S4 criteria failed |
+
+### 5. Reuse Test
+
+Automated end-to-end test of the per-partition REUSE path (tickets 05–08).
+A **base** is a full clean install on a fresh 30G qcow2 disk; each case
+runs on a throwaway overlay of that base (backing = the base). Only the
+overlay is discarded; the base is kept for reuse. The script is
+`tests/qemu_reuse_test.sh`; it reuses the shared VM helpers
+(`tests/vm.sh`) and the installer/verify flow of section 2
+(`tests/qemu_boot_test.sh`), overriding only the globals that differ.
+
+**Base / cached-base / overlay model**
+
+1. **Base**: `ensure_base` boots the ISO on a fresh qcow2, runs the
+   installer with `--base-config` (no `--reuse`), verifies the boot,
+   drops a marker file (`.voidful_marker`) on `/data`, persists the
+   stable identity tokens into a sidecar next to the base image —
+   `data_uuid` (the backing partition's fs UUID, resolved through
+   `cryptsetup status` for LUKS containers), `luks_hash` (hash of the
+   effective base passphrase; LUKS bases only), `esp_vsn` (best-effort,
+   UEFI only) — then powers off. The sidecar is written **last**: a
+   base whose image exists but whose sidecar is missing or malformed is
+   deleted and rebuilt automatically (no manual cleanup needed).
+2. **Cached base**: when the image + a valid sidecar exist, the base is
+   reused without a fresh install. For a LUKS positive case the run's
+   `--luks-passphrase` must hash-match the sidecar `luks_hash` (the
+   container must open with it); `--expect-fail` runs skip the check
+   (their passphrase is intentionally wrong). `--rebuild-base` forces a
+   clean rebuild.
+3. **Case**: a throwaway qcow2 with the base as backing store, booted
+   from the ISO and installed with `--case-config`. `REUSE` partitions
+   must resolve to the base's on-disk partitions 1:1 by position with
+   FSTYPE + identity-token verification before any write. After the
+   case the overlay is discarded and the base preserved.
+
+**Negative case (`--expect-fail`)**
+
+The installer is expected to **fail** at mapping validation before any
+write (REUSE+LUKS containers are opened for inner-fs verification — a
+reversible device-mapper state, no disk writes). Asserts: rc ≠ 0, the
+on-disk state (`lsblk -lno NAME,TYPE,PARTTYPE,FSTYPE,UUID`) is
+byte-identical before/after the case, and the error string
+(`--expect-error STR`, fixed-string grep) is in the guest installer log
+(`/var/log/voidful.log`). `verify_boot` and the marker oracle are
+skipped (the system is expected not to boot). With a LUKS base,
+`--base-luks-passphrase` is required (the run's `--luks-passphrase` is
+the intentionally-wrong one).
+
+**Marker oracle**
+
+`--expect-marker present|absent` (default `absent`) asserts the base's
+marker at `/data/.voidful_marker` after the case: `present` proves the
+`REUSE` partition kept the base's data (the marker survives only if the
+partition was never touched); `absent` is for cases where `/data` is
+non-`REUSE` (wiped + reformatted in place, e.g. the self-demo).
+
+**Usage**
+
+```bash
+# Positive case (ticket 05): combined LUKS passphrase + keyfile
+./tests/qemu_reuse_test.sh --iso /path/to/void-live-x86_64-base.iso \
+    --base-config configs/reuse-base-luks.conf \
+    --case-config configs/reuse-luks.conf \
+    --luks-passphrase voidful --luks-keyfile /tmp/luks.key \
+    --expect-marker present
+
+# Negative case (ticket 05): wrong base passphrase — must fail at
+# mapping, disk state byte-identical
+./tests/qemu_reuse_test.sh --iso /path/to/void-live-x86_64-base.iso \
+    --base-config configs/reuse-base-luks.conf \
+    --case-config configs/reuse-luks.conf \
+    --expect-fail --expect-error map_partitions_for_reuse \
+    --base-luks-passphrase voidful --luks-passphrase WRONG
+
+# Self-demo (fresh install, marker must be ABSENT)
+./tests/qemu_reuse_test.sh --iso /path/to/void-live-x86_64-base.iso \
+    --base-config configs/reuse-base.conf --case-config configs/reuse-fresh.conf \
+    --expect-marker absent
+```
+
+**Options**
+
+| Option | Meaning |
+|--------|---------|
+| `--iso FILE` | Void Linux live ISO (boots both base and case); required |
+| `--base-config CONF` | Clean-install config used to build the base (no `--reuse`); required |
+| `--case-config CONF` | Per-case config; `--reuse "yes" --uuid <uuid>` on `REUSE` partitions (the sentinel `--uuid "__VOIDFUL_DATA_UUID__"` makes the harness inject the base's real data UUID); required |
+| `--base-key KEY` | Name of the cached base (default: `<base-config stem>-<firmware>-<cpu-arch>`) |
+| `--expect-marker M` | Marker oracle expectation: `absent` (default) or `present` |
+| `--expect-fail` | Negative case (see above) |
+| `--expect-error STR` | Error string to assert with `--expect-fail` (fixed-string grep; default: the harness's built-in negative expectation) |
+| `--rebuild-base` | Force a clean rebuild of the cached base |
+| `--firmware FW` | `uefi` (default) or `bios` |
+| `--cpu-arch ARCH` | `x86_64` (default) or `i686` |
+| `--luks-passphrase PASS` | Case LUKS passphrase (or `LUKS_PASSPHRASE` env var) |
+| `--base-luks-passphrase PASS` | Passphrase used for the base build (default: the run's `LUKS_PASSPHRASE`); required for a negative run with a LUKS base |
+| `--luks-keyfile FILE` | Local keyfile copied to the live system (combined credentials): the case still prompts for the passphrase at boot (the keyfile is not in the initramfs); the keyfile is exercised by the post-boot crypttab mount |
+| `--reinstall` | Pass `--reinstall` to the case install (ticket 08 Reinstall+Reuse composition) |
+| `--assert-swap-active` | Assert an active swap device after the case boot (ticket 08 swap matrix) |
+
+**Safety**
+
+The ISO is a separate cdrom device and is never touched. Teardown uses
+the shared `destroy_vm()` (power off + undefine; never
+`--remove-*`). On a failed case the VM is **left running** for
+inspection; the next run's startup teardown cleans it up. A broken base
+(image without a valid sidecar) is recovered automatically on the next
+run.
 
 ## Manual Testing Workflow
 

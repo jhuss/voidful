@@ -181,7 +181,7 @@ All configuration steps inside the chroot environment, in order:
 | 15 | Configure crypttab | Write `/etc/crypttab` entries for LUKS partitions (keyfile column: shared keyfile in single-prompt mode, user keyfile in keyfile mode, `none` otherwise) |
 | 15b | Generate LUKS boot files | Stage the two voidful udev rules (`69-voidful-blkid.rules`, `71-voidful-dm-uuid.rules`) in `.voidful-dracut/` in **all** LUKS modes, plus — single-prompt mode only (`_luks_single_prompt`) — the udev rule, unlock script, and `finished` hook (LUKS only; see `docs/luks.md`) |
 | 16 | Rebuild initramfs | `dracut --force --add crypt --add-drivers ahci` (+ `dracut -i` includes of all staged files) or `dracut --no-hostonly --force` (non-LUKS) |
-| 17 | Install GRUB + Configure terminal | `grub-install` + `grub-mkconfig` + terminal settings (UEFI: `/EFI/BOOT` fallback, NVRAM verification, Secure Boot detection — see "UEFI Boot Hardening") |
+| 17 | Install GRUB + Configure terminal | `grub-install` + `grub-mkconfig` + terminal settings (UEFI: `/EFI/BOOT` fallback, NVRAM verification, Secure Boot detection — see "UEFI Boot Hardening") (BIOS: MBR via biosdisk, single attempt — see "BIOS GRUB Install") |
 | 18 | Create swap file | `fallocate` + `mkswap` + `swapon` (if `SWAP_TYPE="file"`) |
 | 19 | Set btrfs default subvolume | Resolve the named subvolume's numeric ID via `btrfs subvolume list /`, then `btrfs subvolume set-default <numeric-id> /` (for a btrfs root defined with `--subvol`, LUKS or not). `set-default` requires the numeric ID, not the name. |
 | 20 | Generate fstab | Write `/etc/fstab` with UUIDs and mount options |
@@ -238,6 +238,20 @@ For UEFI targets, after a successful `grub-install`, the installer performs thre
 1. **`/EFI/BOOT` fallback guarantee.** `grub-install` 2.12 installs only the vendor directory (`EFI/void_grub/grubx64.efi` or `grubi386.efi`) and does **not** create the standard firmware fallback path. If `/boot/efi/EFI/BOOT/BOOTX64.EFI` (or `BOOTIA32.EFI` on 32-bit firmware) is missing, the installer copies the vendor file there. This matters because a firmware that cannot use the NVRAM entry (e.g. Secure Boot rejecting the unsigned image) falls back to `/EFI/BOOT/BOOTX64.EFI` — without it, the disk is unbootable with no diagnostic.
 2. **NVRAM entry verification.** `grub-install` creates the NVRAM boot entry only when it can reach `efivarfs`; the chroot-prep `efivarfs` mount tolerates failure (`|| true`), so the entry can be silently absent. The installer runs `efibootmgr` inside the chroot and warns if the `void_grub` entry is not present.
 3. **Secure Boot detection.** The installer reads the `SecureBoot` EFI variable from the mounted `efivarfs` (efivarfs layout: `[4-byte attributes][data]`; first data byte `0x01` = enabled) and logs a prominent warning when Secure Boot is on: voidful installs **unsigned** GRUB, which a Secure Boot firmware refuses to load, producing the "no bootable OS" failure. There is no offline remedy (signing GRUB or shipping shim requires a key or network access), so the user must disable Secure Boot in the firmware settings before the first boot.
+
+### BIOS GRUB Install (grub-install)
+
+On BIOS targets the installer writes GRUB to the MBR of the **parent disk** of
+`TARGET_DISK` (a partition resolves to its parent via `lsblk -no PKNAME`; a
+disk resolves to itself). The install is a **single attempt**:
+
+    chroot "${CHROOT_TARGET_DIR}" grub-install --no-floppy --recheck --force --skip-fs-probe "/dev/<parent-disk>"
+
+`--recheck --force --skip-fs-probe` makes GRUB probe the block device directly,
+so no retry loop is needed. If the disk is still not enumerable (e.g. a
+LUKS+chroot environment where the firmware view lags), `grub-install` fails
+with "cannot find a GRUB drive": the step logs the failure and the install
+stops with exit code 1.
 
 ### Step 19: Set Btrfs Default Subvolume
 

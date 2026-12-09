@@ -10,7 +10,7 @@ voidful uses a **system clone** approach (similar to `void-installer --source=lo
 
 1. **Pre-flight** — detect boot mode (UEFI/BIOS), verify root privileges, validate the target disk.
 2. **Configuration** — load a shell-sourceable config file, execute `define_partition()` calls, run cross-validation.
-3. **Partition & format** — write the partition table via `sfdisk` (GPT for UEFI, MBR/DOS for BIOS), format filesystems (`ext4`, `btrfs`, `vfat`, `xfs`), set up LUKS containers, mount everything.
+3. **Partition & format** — write the partition table via `sfdisk` (GPT for UEFI, MBR/DOS for BIOS), format filesystems (`ext4`, `btrfs`, `vfat`, `xfs`), set up LUKS containers, mount everything. In Reuse Mode (any partition `--reuse "yes"`), the configured list maps 1:1 onto the existing on-disk layout instead — no re-layout; `--reuse` partitions keep their data. See `docs/configuration.md` (Reuse Mode).
 4. **System clone** — copy the entire live rootfs to the target disk with `tar --one-file-system --xattrs` (extract restores xattrs via `--xattrs-include='*'`).
 5. **Post-clone cleanup** — remove live-environment files, the live user account, and unnecessary packages.
 6. **Chroot configuration** — 20-step sequence: hostname, locale, keymap, timezone, issue, passwords, user + sudo, runit services, network, LUKS keyfile + crypttab, initramfs rebuild (dracut), GRUB installation, swap file, btrfs default subvolume, fstab generation.
@@ -214,7 +214,9 @@ Standalone (installed, booted system): `sudo ./post_install.sh <task>…` (at le
 ## Testing
 
 - **Static analysis:** `shellcheck install.sh lib/*.sh`
+- **Offline config-validation tests:** `tests/config_validation_test.sh` exercises `validate_config` (including the Reuse Mode rules) with no VM or target disk.
 - **End-to-end QEMU boot test:** `tests/qemu_boot_test.sh` boots the live ISO in a QEMU/libvirt VM, runs the installer on a fresh qcow2 disk, and verifies the installed system boots. See `docs/e2e_boot_test.md` for options and safety rules.
+- **Reuse Mode E2E test:** `tests/qemu_reuse_test.sh` reuses a cached clean-install base disk and runs each case on a throwaway overlay, asserting a `/data` marker as the reuse oracle. See `docs/e2e_boot_test.md` §5.
 - **Installed-system verification:** `tests/verify_installed_system.sh` runs inside the installed system and checks hostname, locale, keymap, timezone, user/sudo, package cleanup, fstab, GRUB, and runit services.
 
 ## Repository structure
@@ -234,7 +236,7 @@ post_install/       Post-install task scripts (index.sh, common.sh, task scripts
 assets/grub_theme/  GRUB theme content (Catppuccin-based, installed as 'void')
 configs/              Example configuration files
 docs/                 Module documentation + GLOSSARY
-tests/                QEMU boot harness + installed-system verification
+tests/                QEMU boot + reuse harnesses, installed-system verification
 ```
 
 ## Documentation

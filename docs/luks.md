@@ -74,7 +74,7 @@ mount /dev/mapper/luks-root /mnt
 
 ## Passphrase and Keyfile
 
-Both `LUKS_PASSPHRASE` and `LUKS_KEYFILE` can be used independently or **together on the same LUKS partition**. Having both provides flexibility: passphrase for interactive boot (typing at the console) and keyfile for automated/unattended boot.
+Both `LUKS_PASSPHRASE` and `LUKS_KEYFILE` can be used independently or **together on the same LUKS partition**. The passphrase unlocks at boot (interactive console prompt); the keyfile is written to a second key slot and copied to `/etc/cryptsetup-keys/` and is used by the **runtime** (post-boot) crypttab mount — the keyfile is **not** in the initramfs, so it does **not** auto-unlock the initial boot.
 
 ### LUKS2 Multiple Key Slots
 
@@ -85,16 +85,20 @@ fallback**. The keyfile slot is chosen by credential mode:
 - **Passphrase only** — slot 0 = passphrase (written via `printf '%s'` to a temp file,
   no trailing newline).
 - **Keyfile only** — slot 0 = the **raw keyfile** (`--key-file "${LUKS_KEYFILE}"`, used
-  directly, never read into memory). crypttab therefore points at the keyfile and boot
-  reads slot 0 = the keyfile.
+  directly, never read into memory). crypttab points at the keyfile for the **runtime**
+  (post-boot) mount. The user keyfile is **not** in the initramfs, so the initial boot
+  still prompts (dracut has no key to unlock with) — the keyfile is not an
+  unattended-boot mechanism.
 - **Both (combined)** — slot 0 = passphrase (via `luksFormat`), slot 1 = keyfile (via
-  `luksAddKey`, authenticated by the passphrase). crypttab points at the keyfile; the
-  initramfs tries the keyfile (slot 1) first and falls back to the passphrase prompt
-  (slot 0) if it is missing.
+  `luksAddKey`, authenticated by the passphrase). crypttab points at the keyfile for the
+  **runtime** (post-boot) mount. The user keyfile is **not** in the initramfs, so the
+  initial boot prompts for the passphrase (slot 0); the keyfile (slot 1) is not tried
+  by the initramfs.
 
-In every mode the bytes written to slot 0 match exactly what crypttab reads at boot
-(passphrase → the passphrase bytes; keyfile → the raw keyfile bytes), so the initramfs
-can decrypt the partition non-interactively.
+The bytes written to slot 0 match what the **runtime** crypttab reads (passphrase → the
+passphrase bytes; keyfile → the raw keyfile bytes). The initramfs only ever decrypts
+with the passphrase (interactive prompt) or the single-prompt-mode shared keyfile; it
+never reads the user keyfile.
 
 ### Passphrase
 
@@ -109,7 +113,7 @@ can decrypt the partition non-interactively.
 - Added to LUKS header in a separate slot during `cryptsetup luksAddKey`
 - Copied to target's `/etc/cryptsetup-keys/` during installation
 - Permissions set to `0400` via `chmod 0400` (no `chown` is run; the file is `root:root` because the installer runs as root and `cp` as root preserves root ownership)
-- Referenced by initramfs cryptsetup hook at boot time
+- Referenced by the crypttab entry and used by the **runtime** (post-boot) cryptsetup mount — **not** by the initramfs (the keyfile is not baked into the initramfs, so the initial boot still prompts for the passphrase)
 - **Unattended mode:** Pass the file path directly to `--key-file`
 - **Important:** The keyfile must exist and be readable on the live ISO at the specified path.
 
@@ -128,15 +132,15 @@ cp "${LUKS_KEYFILE}" "${TARGET_DIR}/etc/cryptsetup-keys/$(basename "${LUKS_KEYFI
 chmod 0400 "${TARGET_DIR}/etc/cryptsetup-keys/$(basename "${LUKS_KEYFILE}")"
 ```
 
-The keyfile is referenced by the crypttab entry and used by dracut at boot time.
+The keyfile is referenced by the crypttab entry and used by the **runtime** (post-boot) cryptsetup mount. It is **not** baked into the initramfs, so the initial boot still prompts for the passphrase; the keyfile automates the post-boot mount of the LUKS device.
 
 ### Configuration Scenarios
 
 | Scenario | `LUKS_PASSPHRASE` | `LUKS_KEYFILE` | Behavior |
 |----------|-------------------|----------------|----------|
-| Passphrase only | Set | Unset | Unlock via passphrase prompt at boot |
-| Keyfile only | Unset | Set | Unlock via keyfile at boot |
-| Both | Set | Set | Try keyfile first, fall back to passphrase prompt |
+| Passphrase only | Set | Unset | Prompt at boot; runtime mount prompts for the passphrase |
+| Keyfile only | Unset | Set | Prompt at boot (the keyfile is not in the initramfs); runtime mount uses the keyfile non-interactively |
+| Both | Set | Set | Prompt for the passphrase at boot (the keyfile is not in the initramfs); runtime mount uses the keyfile non-interactively |
 
 **Multiple LUKS partitions + passphrase only** (the most common setup): the installer
 generates a single shared keyfile on the target (see [Single-Prompt Mode](#single-prompt-mode-multiple-luks-partitions-same-passphrase)),
@@ -158,9 +162,39 @@ When combining LUKS encryption with Btrfs subvolumes, the mount order is critica
 ### Step-by-Step
 
 1. **Open LUKS** with `cryptsetup open` (creates `/dev/mapper/luks-<name>`; LUKS names are derived from the mount point via `_luks_name_from_mount`: `/` → `luks-root`, `/home` → `luks-home`).
-2. **Mount the root btrfs partition FIRST**: mount the mapper to a temporary location, create its subvolume (`@`), unmount the temporary location, then mount with `subvol=@` at `${TARGET_DIR}`.
+2. **Mount the root btrfs partition FIRST**: mount the mapper to a temporary location, create its subvolume (`@`) if it does not yet exist (an existing one is reused), unmount the temporary location, then mount with `subvol=@` at `${TARGET_DIR}`.
 3. **Mount the remaining partitions shallowest-first** (a parent is always mounted before anything nested inside it). Each partition's mount point directory is created **right before its mount**, so a nested mount point (e.g. `/boot/efi`) lands on the already-mounted parent partition (e.g. `/boot`), not in the rootfs. Btrfs partitions use the temporary-mount → create subvolume → mount subvolume sequence (e.g. `/home` with `subvol=@home`); non-btrfs partitions are mounted directly.
 4. **Unmount deepest-first** (nested mount points before their parents, then the root), then close the LUKS mappers. See `docs/partitioning.md` (Unmount Order).
+
+## Pre-Install Unmount (Reinstall / Reuse)
+
+When re-running over a previous install on the same disk, `stage_partition()` first runs `_pre_install_unmount()` (in `install.sh`) so the pipeline's `cryptsetup open` does not fail with "Device already exists". It performs four best-effort steps, in order:
+
+1. **Unmount existing raw partitions** of the target disk (`umount -f`).
+2. **Unmount LUKS sub-device mounts of the target disk, deepest-first** — every mount point whose source is a `luks-*` mapper owned by the target disk (found in `/proc/mounts`), nested paths before their parents, exactly like `_teardown()`. This runs **before** the mapper close in step 3: closing a mapper that still has mounted subvolumes fails with "device is busy", the close is only a warning, and the mapper name stays allocated — so the next `cryptsetup open` of the same name fails with "Device already exists".
+3. **Close existing `luks-*` mappers** of the target disk (`cryptsetup close`, best-effort).
+4. **Swap off** any active swap backed by the target disk's partitions.
+
+**Mapper ownership check:** a mapper counts as belonging to the target disk if *either* its resolved backing path (`readlink -f`) starts with the disk name, *or* `lsblk -lno NAME,PKNAME` lists the mapper as a child of one of the disk's partitions (the mapper's `PKNAME` matches `<disk-base><n>`). The `--list` (`-l`) flag is required: without it, `lsblk` prints a tree-decorated representation (child lines start with `|` or `` ` ``), the flat `NAME`/`PKNAME` columns do not align to field 1, and the mapper is silently missed. The `lsblk` check is the one that actually matches in practice: under eudev, `/dev/mapper/luks-*` is a symlink to the `dm-*` node, so the path prefix check alone silently misses and the mapper would be left open.
+
+The same routine is gated on **reuse mode** (`REUSE_MODE=true`), which is derived from the config when a `REUSE` partition is declared (see `docs/GLOSSARY.md` section 14 and `.scratch/reuse-partitions/spec.md`), so that previously mounted state on kept `REUSE` partitions is cleared before the pipeline proceeds. Every step is best-effort: a failure logs a warning and the pipeline continues (the subsequent `wipefs`/`sfdisk`/format steps make stale state irrelevant for wiped partitions).
+
+## REUSE: Pre-existing LUKS Container
+
+When a `REUSE` partition is LUKS, the installer **never re-formats the container** — `format_luks_partitions` skips `REUSE` rows before `luksFormat` (log: "Reusing LUKS container … identity verified at mapping, skipping LUKS format"). Instead, the mapping step (`map_partitions_for_reuse`, which runs before any write) verifies and opens the pre-existing container:
+
+1. **Container check** — the on-disk partition's fs type must be `crypto_LUKS` (`REUSE mismatch on <mount> (/dev/<name>) — fs: expected 'crypto_LUKS', on-disk is '<actual>'`).
+2. **Open the mapper** — if `luks-<name>` is not already active, `_luks_open_with_credentials` opens it:
+   - **passphrase first** (`printf '%s' "${LUKS_PASSPHRASE}" | cryptsetup --batch-mode open --key-file - <device> luks-<name>` — raw bytes, no trailing newline, no `--type` so both `luks1` and `luks2` headers are accepted);
+   - **keyfile fallback** when `LUKS_KEYFILE` is set and readable;
+   - if neither succeeds: a hard error (`REUSE LUKS open failed on <mount> (/dev/<name>) — wrong passphrase or no matching key (mapper: luks-<name>)`); in report mode the failure is recorded and the check continues, in production the run aborts.
+3. **Inner fs check** — `blkid` on the opened mapper must match the config's `--fs` (`REUSE mismatch on <mount> (/dev/mapper/<name>) — inner fs: expected 'X', on-disk is 'Y'`), mirroring the plain (non-LUKS) fs check.
+
+Opening a container is **reversible device-mapper state only — no disk writes**. A wrong passphrase aborts the run before any write, so a failed `REUSE`+LUKS run leaves the disk byte-identical (asserted by the e2e harness). The opened mappers stay active for the rest of the run, which is why:
+
+- `open_luks_partitions` runs the combined-credential `luksAddKey` (slot 1 = keyfile, passphrase authenticates) **unconditionally** before the open guard — for `REUSE` rows this re-adds the keyfile to the pre-existing container (a duplicate key is a warning, not an error);
+- `open_luks_partitions` skips the `cryptsetup open` **only when `REUSE_MODE=true` and the mapper is already active** (i.e. opened at mapping). Fresh installs keep the hard fail on a pre-existing mapper — an active `luks-<name>` there masks a different partition;
+- the post-open mapper-existence check (`[[ -e /dev/mapper/luks-<name> ]]`) still runs in both modes.
 
 ## crypttab Configuration
 

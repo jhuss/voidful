@@ -22,7 +22,7 @@ readonly _VM_SH_LOADED=1
 
 # _wire_serial_tcp
 #
-# Rewires the VM's serial console to a TCP socket (127.0.0.1:12750) that the
+# Rewires the VM's serial console to a TCP socket (CONSOLE_HOST:CONSOLE_PORT) that the
 # console-first boot verification connects to (tests/vmconsole.sh). Replaces
 # any pty/file/serial chardev, drops the <console> alias block (the harness
 # talks to the TCP port directly), and is a no-op when the domain already has
@@ -87,6 +87,33 @@ _wire_serial_tcp() {
     log_success "Serial console wired to tcp ${CONSOLE_HOST}:${CONSOLE_PORT}"
 }
 
+# _check_console_port_free
+#
+# Fail early when CONSOLE_PORT is held by another process while the test
+# domain is not running: a leftover domain (or any other service) holding the
+# port makes the wired serial's `virsh start` fail with an opaque "Address
+# already in use", and the live-phase console protocol attaches to the wrong
+# VM's serial (a silent decoy — minutes of silence, empty transcript). When
+# the domain is already up, the listener may be its own serial — that is
+# fine, so the check passes.
+#
+# Call once at harness startup (after arg parsing), before the flow.
+_check_console_port_free() {
+    local state
+    state=$(virsh --connect "${VIRSH_URI}" domstate "${VM_NAME}" 2>/dev/null || true)
+    case "${state}" in
+        running|paused|suspended|intrans|pmsuspended)
+            # Domain is up: its own QEMU may legitimately hold the port.
+            return 0
+            ;;
+    esac
+    if bash -c "exec 3<>/dev/tcp/${CONSOLE_HOST}/${CONSOLE_PORT}" 2>/dev/null; then
+        log_error "Console port ${CONSOLE_PORT} is in use by another process (domain ${VM_NAME} is ${state:-not defined}). Free the port or set CONSOLE_PORT to a free port and retry."
+        return 1
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # _run_console_protocol / _collect_console_protocol
 #
@@ -108,12 +135,28 @@ _wire_serial_tcp() {
 #
 # The prompt-count assertion happens in the foreground after the subshell
 # exits (subshell variables do not propagate): the transcript is grepped.
+# In BOTH passphrase-only and keyfile (combined) modes the LUKS device
+# prompts once at boot and the feeder answers it with the passphrase: the
+# user keyfile is NOT baked into the initramfs (docs/luks.md,
+# docs/limitations.md) — it automates the post-install mount only, so it
+# does not suppress the boot prompt. Only a system with no LUKS devices
+# prompts zero times (the protocol then just wakes the GRUB menu and the
+# collector returns without a prompt assertion).
 # Sets CONSOLE_JOB_PID (0 if not started).
 # ---------------------------------------------------------------------------
 _run_console_protocol() {
     CONSOLE_JOB_PID=0
     local luks=0
-    [[ -n "${LUKS_PASSPHRASE}" ]] && luks=1
+    # Feed the passphrase whenever LUKS_PASSPHRASE is set — passphrase-only
+    # mode AND keyfile (combined) mode. In keyfile mode the user keyfile is
+    # NOT baked into the initramfs (docs/luks.md, docs/limitations.md): it
+    # automates post-install mount only, so the LUKS device still prompts at
+    # boot and the feeder must answer it with the passphrase (a valid slot-0
+    # key). The keyfile itself is exercised by the post-install crypttab
+    # mount, not by the boot prompt.
+    if [[ -n "${LUKS_PASSPHRASE}" ]]; then
+        luks=1
+    fi
     (
         set +e
         console_open || exit 1
@@ -126,40 +169,64 @@ _run_console_protocol() {
         exit 0
     ) &
     CONSOLE_JOB_PID=$!
-    log_info "Console protocol running in background (pid ${CONSOLE_JOB_PID}; transcript ${CONSOLE_TRANSCRIPT})"
+    if [[ "${luks}" == "1" ]]; then
+        log_info "Console protocol running in background (pid ${CONSOLE_JOB_PID}; transcript ${CONSOLE_TRANSCRIPT}; LUKS passphrase feeder active)"
+    else
+        log_info "Console protocol running in background (pid ${CONSOLE_JOB_PID}; transcript ${CONSOLE_TRANSCRIPT})"
+    fi
 }
 
 # Reap the background console protocol and assert the LUKS boot invariants:
-# exactly one "Enter passphrase" line must have been observed (single-prompt
-# mode invariant, docs/luks.md), and the transcript must NOT contain
-# "Illegal number" — the dash error cryptroot-ask prints when the rd.luks.*
-# cmdline is duplicated (an initramfs-baked cmdline on top of the GRUB one;
-# docs/luks.md). Without LUKS this only reaps and warns.
-# Returns 1 when a LUKS prompt was expected but the count is not 1, or when
+# whenever LUKS_PASSPHRASE is set (passphrase-only OR keyfile/combined mode)
+# the LUKS device prompts once at boot and the feeder answers it with the
+# passphrase — exactly one "Enter passphrase" line must have been observed
+# (single-prompt layout invariant; the user keyfile is not in the initramfs,
+# so it does NOT suppress the boot prompt, docs/luks.md +
+# docs/limitations.md). The keyfile is exercised by the post-install
+# crypttab mount, not by the boot. Without LUKS (no passphrase) the protocol
+# only wakes GRUB and the collector returns without a prompt assertion. In all
+# LUKS modes the transcript must NOT contain "Illegal number" — the dash error
+# cryptroot-ask prints when the rd.luks.* cmdline is duplicated (an
+# initramfs-baked cmdline on top of the GRUB one; docs/luks.md).
+# Returns 1 when the expected prompt count was not observed, or when
 # "Illegal number" appears in the transcript.
 _collect_console_protocol() {
     local prompt_count=0
     local pid="${CONSOLE_JOB_PID:-0}"
+    local keyfile_mode=0
+    [[ -n "${LUKS_KEYFILE:-}" ]] && keyfile_mode=1
+    local luks=0
+    [[ -n "${LUKS_PASSPHRASE}" ]] && luks=1
     if (( pid > 0 )); then
         wait "${pid}" || log_warn "Console protocol exited non-zero (see transcript ${CONSOLE_TRANSCRIPT})"
     fi
     prompt_count=$(grep -c "Enter passphrase" "${CONSOLE_TRANSCRIPT}" 2>/dev/null || true)
     prompt_count="${prompt_count:-0}"
-    if [[ -n "${LUKS_PASSPHRASE}" ]]; then
-        if grep -q "Illegal number" "${CONSOLE_TRANSCRIPT}" 2>/dev/null; then
-            log_error "Console: 'Illegal number' error in the boot transcript (duplicated rd.luks.* cmdline)"
-            console_dump_tail 40 || true
-            return 1
-        fi
-        if [[ "${prompt_count}" -eq 1 ]]; then
-            log_success "Console: exactly one LUKS passphrase prompt observed (single-prompt mode confirmed)"
-            log_success "Console: no 'Illegal number' errors in the boot transcript"
-            return 0
-        fi
-        log_error "Console: expected exactly one LUKS prompt, observed ${prompt_count}"
+    # Shared failure for all LUKS modes: a duplicated rd.luks.* cmdline makes
+    # dash's cryptroot-ask print "Illegal number".
+    if grep -q "Illegal number" "${CONSOLE_TRANSCRIPT}" 2>/dev/null; then
+        log_error "Console: 'Illegal number' error in the boot transcript (duplicated rd.luks.* cmdline)"
         console_dump_tail 40 || true
         return 1
     fi
+    # A LUKS device prompts once at boot in BOTH passphrase-only and
+    # keyfile (combined) modes — the user keyfile is not in the initramfs,
+    # so it does not suppress the boot prompt (the feeder answers it with
+    # the passphrase; the keyfile is exercised by the post-install
+    # crypttab mount). Single-prompt layout: exactly one.
+    if [[ "${luks}" == "1" ]]; then
+        local mode_label
+        [[ "${keyfile_mode}" == "1" ]] && mode_label="keyfile (combined)" || mode_label="passphrase-only"
+        if [[ "${prompt_count}" -eq 1 ]]; then
+            log_success "Console: exactly one LUKS prompt observed, answered (${mode_label}; single-prompt layout confirmed)"
+            log_success "Console: no 'Illegal number' errors in the boot transcript"
+            return 0
+        fi
+        log_error "Console: expected exactly one LUKS prompt in ${mode_label} mode, observed ${prompt_count}"
+        console_dump_tail 40 || true
+        return 1
+    fi
+    # No LUKS (no passphrase): the protocol only woke the GRUB menu.
     return 0
 }
 
@@ -171,6 +238,24 @@ destroy_vm() {
         virsh --connect "${VIRSH_URI}" undefine "${VM_NAME}" --nvram 2>/dev/null || true
         virsh --connect "${VIRSH_URI}" undefine "${VM_NAME}" 2>/dev/null || true
     fi
+}
+
+# cleanup_nvram — remove the domain's OVMF NVRAM files (stale from a
+# previous run). destroy_vm() already undefines with --nvram, but if that
+# fails (the fallback undefine without --nvram then succeeds), the NVRAM
+# files survive and the next virt-install run reuses them: OVMF with
+# --boot menu=on halts at the boot menu waiting for F2/F8 input because
+# the old boot entries exist. A fresh NVRAM has no entries, so no menu is
+# shown and OVMF falls back to the default boot order (empty disk, then
+# ISO cdrom).
+cleanup_nvram() {
+    local stale_nvram
+    for stale_nvram in /var/lib/libvirt/qemu/nvram/"${VM_NAME}"*; do
+        if [[ -e "${stale_nvram}" ]]; then
+            log_info "Removing stale OVMF NVRAM: ${stale_nvram}"
+            rm -f "${stale_nvram}"
+        fi
+    done
 }
 
 # _fix_test_vm_watchdog — set action='none' on the iTCO watchdog in the
@@ -235,7 +320,11 @@ _fix_test_vm_watchdog() {
 # domain reusing the same MAC, the pre-restart lease still sits there and
 # may be served to a leftover VM), while the row for the guest's actual
 # current lease can show a "-" MAC. Other live VMs on the network have
-# their own MACs. The ping populates the host ARP entry we then inspect.
+# their own MACs. A TCP probe to the guest's sshd port populates the host
+# ARP entry we then inspect. It is a bash /dev/tcp connect (no
+# CAP_NET_RAW needed, unlike ping, which is unavailable on many hosts) and
+# confirms sshd is accepting connections — the exact prerequisite for the
+# SSH steps that follow.
 _detect_guest_ip() {
     local vm_mac candidates row_ip arp_mac
     vm_mac=$(virsh --connect "${VIRSH_URI}" dumpxml "${VM_NAME}" 2>/dev/null \
@@ -246,7 +335,7 @@ _detect_guest_ip() {
         | awk 'NF == 4 && $3 == "ipv4" { split($4, _a, "/"); print _a[1] }' | sort -u || true)
     while IFS= read -r row_ip; do
         [[ -z "${row_ip}" ]] && continue
-        ping -c1 -W2 "${row_ip}" >/dev/null 2>&1 || continue
+        timeout 3 bash -c "exec 3</dev/tcp/${row_ip}/22" >/dev/null 2>&1 || continue
         arp_mac=$(ip -o neigh show "${row_ip}" 2>/dev/null | awk '/lladdr/ {print $5}' \
             | tr '[:upper:]' '[:lower:]' || true)
         if [[ "${arp_mac}" == "${vm_mac}" ]]; then

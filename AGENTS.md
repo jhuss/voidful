@@ -84,7 +84,9 @@ Void Linux uses **runit** as its init system. **systemd is NOT available and MUS
 │   ├── example-btrfs.conf     # Btrfs subvolumes example configuration
 │   ├── example-encrypted.conf # UEFI + LUKS + ext4 example configuration
 │   ├── example-encrypted-btrfs.conf # UEFI + dual LUKS + Btrfs subvolumes example
-│   └── example-minimal.conf   # Minimal install example configuration
+│   ├── example-minimal.conf   # Minimal install example configuration
+│   ├── example-reuse.conf     # Reuse Mode example (in-place reinstall; data partition preserved)
+│   └── reuse-*.conf           # Reuse Mode test configs (base build + E2E case configs)
 ├── docs/
 │   ├── GLOSSARY.md            # Project domain terminology
 │   ├── configuration.md       # Configuration pattern, validation rules, examples
@@ -105,9 +107,11 @@ Void Linux uses **runit** as its init system. **systemd is NOT available and MUS
 │   ├── limitations.md         # Known limitations and unsupported features
 │   └── agents/                # Agent skill conventions (domain.md, issue-tracker.md)
 └── tests/
-    ├── syntax_check.sh        # Shellcheck and static analysis wrapper
+    ├── config_validation_test.sh # Offline config-validation tests (reuse rules; no VM or disk)
     ├── vm.sh                  # Shared VM helpers (console wiring, guest IP detection, teardown)
+    ├── vmconsole.sh          # Serial-over-TCP console driver for the e2e harness (sourced by qemu_boot_test.sh and qemu_reuse_test.sh)
     ├── qemu_boot_test.sh      # End-to-end QEMU/libvirt boot test harness
+    ├── qemu_reuse_test.sh    # Reuse Mode E2E harness (cached base + overlay cases, marker oracle)
     ├── qemu_suspend_hibernate_test.sh # S3/S4 (suspend/hibernate) E2E test on the installed VM
     └── verify_installed_system.sh # Post-install system verification checklist
 ```
@@ -144,7 +148,7 @@ Installers MUST show step progress and sub-step feedback during long operations.
 
 ## Configuration Pattern
 
-Configuration files are shell-sourceable and use a function-based approach for partition definitions. Each partition is defined via `define_partition` with explicit named parameters (`--mount`, `--size`, `--fs`, `--luks`, `--subvol`). When `--luks "yes"`, credentials are read from environment variables: `LUKS_PASSPHRASE` and/or `LUKS_KEYFILE` (at least one required; both can be set for passphrase + keyfile fallback). See `docs/configuration.md` for the full specification, validation rules, and `define_partition` implementation details.
+Configuration files are shell-sourceable and use a function-based approach for partition definitions. Each partition is defined via `define_partition` with explicit named parameters (`--mount`, `--size`, `--fs`, `--luks`, `--subvol`, `--reuse`, `--uuid`). When `--luks "yes"`, credentials are read from environment variables: `LUKS_PASSPHRASE` and/or `LUKS_KEYFILE` (at least one required; both can be set — the passphrase unlocks at boot, the keyfile is used for the runtime post-boot mount). See `docs/configuration.md` for the full specification, validation rules, and `define_partition` implementation details.
 
 ## Optional Configuration
 
@@ -154,7 +158,7 @@ Beyond the core partition definitions, the installer supports optional configura
 - **User account**: `ROOT_PASS`, `CREATE_USER`, `USER_LOGIN`, `USERNAME`, `USER_PASS`, `USER_SHELL`, `USER_GROUPS` (passwords may come from `ROOT_PASS`/`USER_PASS` env vars)
 - **Network configuration**: `NETWORK_DEVICE`, `NETWORK_MODE`, `NETWORK_IP`, `NETWORK_GATEWAY`, `DNS_SERVERS` — wired (DHCP/static) and wireless (wpa_supplicant)
 - **Service management**: `ENABLED_SERVICES` — comma-separated list of runit services to enable
-- **LUKS credentials**: `LUKS_PASSPHRASE` (plaintext passphrase) and/or `LUKS_KEYFILE` (file path on live ISO) — at least one required when any partition has `--luks "yes"`; both can be set for passphrase + keyfile fallback (see `docs/luks.md`)
+- **LUKS credentials**: `LUKS_PASSPHRASE` (plaintext passphrase) and/or `LUKS_KEYFILE` (file path on live ISO) — at least one required when any partition has `--luks "yes"`. The passphrase unlocks at boot (the console prompts in all LUKS modes — the keyfile is not in the initramfs); the keyfile is written to a second key slot and copied to `/etc/cryptsetup-keys/` for the runtime post-boot mount (see `docs/luks.md`)
 
 See `docs/configuration.md` for the complete list of optional variables and their validation rules.
 
@@ -166,7 +170,7 @@ The installer executes the following stages sequentially. Each step delegates to
 
 1. **Pre-flight Check**: Detect boot mode (UEFI/BIOS) from hardware, verify root privileges, and validate target disk availability. See `docs/hardware.md`.
 2. **Configuration Loading**: Source config files, execute `define_partition()` calls, and run `validate_config()` with cross-validation rules. See `docs/configuration.md`.
-3. **Partition & Format**: Generate GPT partition table via `sfdisk`, format filesystems, setup LUKS encryption, configure swap, and mount target filesystems. Boot-mode-reconciliation (`_reconcile_partitions_for_boot_mode`) drops firmware-incompatible partitions (e.g. `/boot/efi` on BIOS) before layout generation. See `docs/partitioning.md` and `docs/hardware.md#boot-mode-partition-reconciliation`.
+3. **Partition & Format**: Generate GPT partition table via `sfdisk`, format filesystems, setup LUKS encryption, configure swap, and mount target filesystems. Boot-mode-reconciliation (`_reconcile_partitions_for_boot_mode`) drops firmware-incompatible partitions (e.g. `/boot/efi` on BIOS) before layout generation. When `REUSE_MODE` is true (any partition `--reuse "yes"`), the pre-install unmount runs and the stage maps the configured partitions 1:1 onto the on-disk layout (`map_partitions_for_reuse` — verification + LUKS open, no re-layout, no writes); the boot-mode reconciliation is skipped. See `docs/partitioning.md` (Reuse Mode) and `docs/luks.md`.
 4. **System Clone**: Clone the live system rootfs to the target disk. Shows step progress and sub-step feedback during the operation. See `docs/clone_mode.md` and `docs/progress.md`.
 5. **Post-Clone Cleanup**: Remove live environment files, remove live user account, and remove unnecessary packages. See `docs/clone_mode.md`.
 6. **Chroot Configuration**: Mount bind filesystems, then execute the 20-step sequence: hostname/locale/keymap/timezone, passwords, user creation, sudo, network, services, LUKS keyfile + crypttab, initramfs rebuild, bootloader, swap file, btrfs default subvolume, and fstab generation. See `docs/user_config.md`.
@@ -176,7 +180,7 @@ The installer executes the following stages sequentially. Each step delegates to
 
 ## Testing: QEMU Boot Harness (`tests/qemu_boot_test.sh`)
 
-The only way to validate end-to-end behavior is a full VM boot + install in QEMU via libvirt. Do **not** hand-edit disks or run raw `virsh` teardown commands against the test VM — see the safety rules below. The S3/S4 (suspend/hibernate) E2E test on the installed VM is `tests/qemu_suspend_hibernate_test.sh` (shared VM helpers in `tests/vm.sh`; spec in `docs/e2e_boot_test.md` section 4) — it never touches the ISO or the VM's root disk (the VM CONFIG stage may power the domain off and redefine its XML with the working-VM blocks; a configuration change, not a VM recreation).
+The only way to validate end-to-end behavior is a full VM boot + install in QEMU via libvirt. Do **not** hand-edit disks or run raw `virsh` teardown commands against the test VM — see the safety rules below. The S3/S4 (suspend/hibernate) E2E test on the installed VM is `tests/qemu_suspend_hibernate_test.sh` (shared VM helpers in `tests/vm.sh`; spec in `docs/e2e_boot_test.md` section 4) — it never touches the ISO or the VM's root disk (the VM CONFIG stage may power the domain off and redefine its XML with the working-VM blocks; a configuration change, not a VM recreation). The Reuse Mode E2E harness is `tests/qemu_reuse_test.sh` (spec in `docs/e2e_boot_test.md` section 5): it reuses a cached clean-install base disk (kept across runs) and runs each case on a throwaway overlay, asserting the `/data` marker as the reuse oracle — it never touches the ISO either.
 
 ### When to use it
 
@@ -196,7 +200,9 @@ Options:
   --verify-only          Fast re-test: reboot the existing installed VM (hard virsh reset) and
                         verify it boots through the serial console gate (GRUB menu, LUKS
                         prompt) and is reachable via SSH. No ISO boot, no install. For
-                        LUKS, asserts exactly one passphrase prompt.
+                        LUKS, asserts the prompt count (passphrase-only: exactly 1,
+                        answered; keyfile (combined): exactly 1, answered — the keyfile is
+                        not in the initramfs, so boot still prompts).
   --destroy-vm             Tear down the VM + root disk at the END, but ONLY if the install succeeded
   --cpu-arch ARCH          x86_64 (default) or i686
   --firmware FW            uefi (default) or bios

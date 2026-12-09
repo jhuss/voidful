@@ -78,6 +78,8 @@ define_partition \
 | `--fs` | Yes | — | Filesystem type (`ext4`, `vfat`, `btrfs`, `xfs`) |
 | `--luks` | No | `"no"` | `yes` or `no` |
 | `--subvol` | No | `""` (none) | Btrfs subvolume name (e.g., `@`, `@home`) — only meaningful with `--fs "btrfs"` |
+| `--reuse` | No | `"no"` | `yes` or `no` — reuse the existing partition at this mount point (forbidden on `/`) |
+| `--uuid` | Conditional | `""` (none) | Identity token of the partition to reuse (required when `--reuse "yes"`): a 32-hex serial, a 36-char dashed UUID, or a 4-4-hex volume serial |
 
 ### Sourcing Order
 
@@ -89,6 +91,41 @@ source "${CONFIG_FILE}"
 ```
 
 This ensures `define_partition()` is available when the config file is parsed.
+
+### REUSE_MODE
+
+`REUSE_MODE` is a **derived** global — set by `validate_config`, never by the config file: `true` when any partition declares `--reuse "yes"`, `false` otherwise. It is the single branch flag consumed by the pre-install unmount gate and the partitioning stage.
+
+### Reuse Mode
+
+When `REUSE_MODE` is `true`, the partitioning stage switches from re-layout to **1:1 positional mapping**: the configured partition list (including any code-appended swap partition) maps onto the on-disk partitions one-to-one, in order. No partition table is regenerated (`sfdisk` is never run), and REUSE partitions are never reformatted. Non-REUSE partitions on the disk are cleared in place (`wipefs -a`) and reformatted without re-partitioning. Before any of this, the existing state on the target disk is unmounted (partitions, LUKS sub-device mounts, LUKS mappers).
+
+**Identity verification before any write.** For every REUSE partition, `map_partitions_for_reuse` (lib/partitioning.sh) verifies the on-disk filesystem type against `--fs` and the `--uuid` token against the on-disk identity — the 32-hex partition serial (`lsblk`) for plain filesystems, the LUKS container UUID for `crypto_LUKS` partitions (opening the container with the provided credentials to check it), and the 4-4-hex volume serial for vfat. A mismatch, a wrong LUKS passphrase, or a partition-count mismatch is a hard error that aborts the install before any disk write. This token check is the disambiguator: a same-fs-type positional swap (e.g. two ext4 data partitions) would otherwise be preserved silently, and an unattended installer must abort loudly on a mismatched layout instead of continuing. The cost is one `lsblk` run and pasting the token into the config; in exchange the dry run stays disk-free (check 16 — the token is format-checked at validation, its value only at mapping time).
+
+**Boot-mode reconciliation is skipped in reuse mode.** The configured list must match the on-disk layout exactly, including firmware-incompatible partitions: a base built for UEFI and reused on BIOS hardware must still list the ESP (it is mapped but unused at boot).
+
+`validate_config` checks 12–16 govern `--reuse` / `--uuid` / `REUSE_MODE`:
+
+- **Check 12**: `--reuse "yes"` is forbidden on `/` — the clone is a `tar` merge, so a reused `/` would silently preserve stale files.
+- **Check 13**: `REUSE_MODE` is derived when any partition declares `--reuse "yes"` (it then skips size checks 3–4 — sizes are accepted but ignored, since the on-disk layout is authoritative).
+- **Check 14**: every REUSE partition must carry `--uuid` (the identity token; without it a same-fs-type positional swap would be preserved silently).
+- **Check 15**: `--uuid` is only valid together with `--reuse "yes"`.
+- **Check 16**: the `--uuid` token format — 32-hex partition serial, 36-char dashed UUID, or 4-4-hex volume serial. Format-only; the value is verified against the on-disk identity at mapping time (after the pre-install unmount).
+
+The LUKS rules also apply to REUSE+LUKS partitions: check 5 (at least one of `LUKS_PASSPHRASE` / `LUKS_KEYFILE` must be set — the pre-existing container is opened with the provided credentials at mapping time) and check 8 (LUKS requires an unencrypted `/boot`, plus `/boot/efi` on UEFI).
+
+`--reinstall` and reuse are orthogonal and composable (glossary §14): `--reinstall` on its own re-runs the full pipeline with a fresh `sfdisk` re-layout (no data preserved); with a reuse config the pre-install unmount still runs, but the partitioning stage takes the reuse branch — no re-layout, REUSE partitions keep their data.
+
+Example — a LUKS-encrypted `/data` reused by its container UUID (see `configs/reuse-luks.conf`):
+
+```bash
+define_partition --mount "/data" --size "+8G" --fs "ext4" \
+    --luks "yes" --reuse "yes" --uuid "9f4a2b1e-8c3d-4e5f-a6b7-2d3e4f5a6b7c"
+```
+
+The `__VOIDFUL_DATA_UUID__` / `__VOIDFUL_ESP_VSN__` tokens in `configs/reuse-*.conf` are test-harness placeholders (`tests/qemu_reuse_test.sh` replaces them with the base disk's real values) — they are not an installer feature.
+
+> **Documented example.** `configs/example-reuse.conf` is the canonical plain (non-LUKS) reuse configuration: paste the data partition's real `lsblk` token into its `--uuid` and run. The `configs/reuse-*.conf` files are the end-to-end harness cases (`tests/qemu_reuse_test.sh`) — the same layouts with the sentinel placeholders above.
 
 ### SWAP_TYPE and SWAP_SIZE
 
@@ -197,6 +234,13 @@ See `docs/user_config.md` for complete sudo configuration details.
 16. LUKS partitions require BOTH `/boot` (kernel/initramfs) AND `/boot/efi` (UEFI only) — GRUB must read kernel/initramfs from unencrypted partitions
 17. When LUKS is used, at least one partition must have `--mount "/boot"` with `--luks "no"` (unencrypted boot partition)
 18. When TIMEZONE is set, /usr/share/zoneinfo/${TIMEZONE} must exist as a regular file (validated in stage 2, before any disk operation)
+19. `--reuse "yes"` is forbidden on the root partition — the clone is a tar merge and would leave stale files on a reused `/`
+20. `--uuid` is required on every `--reuse "yes"` partition
+21. `--uuid` on a non-`--reuse` partition is an error (fail-fast)
+22. The `--uuid` token is format-checked against three shapes (32-hex serial, 36-char dashed UUID, 4-4-hex volume serial); its **value** is verified only at mapping time, keeping the dry run disk-free
+23. `REUSE_MODE` (any partition `--reuse "yes"`) skips the size checks (rules 8–9): `--size` is accepted but ignored, and mid-list empty sizes are not rejected
+24. Array length consistency: `PART_SIZES`, `PART_FS`, `PART_LUKS`, `PART_REUSE`, and `PART_UUIDS` are each checked against `PART_MOUNTS`
+25. `REUSE` and `LUKS` may coexist on a partition — subject to the credentials check (rule 5)
 
 ### Disk Size Validation
 

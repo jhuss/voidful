@@ -83,6 +83,48 @@ _luks_name_from_mount() {
     fi
 }
 
+# _luks_open_with_credentials()
+#
+# Open a (possibly pre-existing) LUKS container with the non-interactive
+# credentials from the environment. No --type flag: works for both luks1 and
+# luks2 containers (the installer only formats luks2, but a reused container
+# may predate it).
+#   1. LUKS_PASSPHRASE via stdin (no trailing newline) — slot 0 for
+#      passphrase-only and combined-credentials containers
+#   2. LUKS_KEYFILE fallback — slot 1 (combined) or slot 0 (keyfile-only)
+#
+# Used by map_partitions_for_reuse() for REUSE+LUKS partitions. Opening is a
+# reversible device-mapper state change, not a disk write, so all
+# verification still happens before any write.
+#
+# Args: $1 = LUKS container device (e.g. /dev/sda2)
+#       $2 = mapper name (e.g. luks-data)
+# Returns: 0 if the container is open after the call, 1 otherwise
+_luks_open_with_credentials() {
+    local device="${1:?_luks_open_with_credentials: device required}"
+    local mapper="${2:?_luks_open_with_credentials: mapper name required}"
+    local err=""
+
+    if [[ -n "${LUKS_PASSPHRASE:-}" ]]; then
+        if err=$(printf '%s' "${LUKS_PASSPHRASE}" | cryptsetup --batch-mode open \
+            --key-file - "${device}" "${mapper}" 2>&1); then
+            return 0
+        fi
+        log_error "_luks_open_with_credentials: passphrase open failed: ${err}"
+    fi
+
+    if [[ -n "${LUKS_KEYFILE:-}" && -f "${LUKS_KEYFILE}" ]]; then
+        if err=$(cryptsetup --batch-mode open --key-file "${LUKS_KEYFILE}" \
+            "${device}" "${mapper}" 2>&1); then
+            return 0
+        fi
+        log_error "_luks_open_with_credentials: keyfile open failed: ${err}"
+    fi
+
+    log_error "_luks_open_with_credentials: no usable LUKS credentials for ${device} (set LUKS_PASSPHRASE and/or LUKS_KEYFILE)"
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 # build_sfdisk_input()
 # ---------------------------------------------------------------------------
@@ -201,7 +243,10 @@ build_sfdisk_input() {
         fi
     done
 
-    # Set global variable and output to stdout
+    # Set global variable and output to stdout. PARTITION_LAYOUT_TEXT is read
+    # cross-file by install.sh (progress display); shellcheck sees no local
+    # read here, hence the disable.
+    # shellcheck disable=SC2034
     PARTITION_LAYOUT_TEXT="${sfdisk_input}"
     printf "%b" "${sfdisk_input}"
 }
@@ -394,6 +439,219 @@ wipe_and_partition() {
 }
 
 # ---------------------------------------------------------------------------
+# map_partitions_for_reuse()
+# ---------------------------------------------------------------------------
+# map_partitions_for_reuse <disk> [report]
+#
+# Reuse-mode partition mapping (read-only). Called INSTEAD of
+# wipe_and_partition() when REUSE_MODE=true. Maps the configured partitions
+# (PART_MOUNTS[i], including the code-appended /swap partition) onto the
+# on-disk partitions positionally (config index i <-> i-th partition of the
+# disk, ascending by partition number) and identity-verifies every partition
+# marked REUSE, strictly, before ANY write:
+#
+#   1. Partition COUNT must match exactly (on-disk vs configured, swap
+#      included) — a mismatch aborts with both listings.
+#   2. For each REUSE=yes partition:
+#      a. Filesystem check: on-disk FSTYPE must equal the configured fs
+#         (for REUSE+LUKS partitions, the on-disk fs must be crypto_LUKS;
+#         the inner filesystem is verified when the container is opened —
+#         ticket 05; a wrong passphrase hard-fails with no writes).
+#      b. Serial check: on-disk UUID/serial must equal the configured
+#         --uuid, compared case-insensitively with dashes stripped, uniform
+#         across filesystem types (ext4/xfs/btrfs fs UUID, crypto_LUKS
+#         container UUID, vfat volume serial).
+#   3. Non-REUSE partitions are mapped by position only; they are cleared
+#      (wipefs -a) and reformatted in place by format_partitions() /
+#      format_swap_partitions(), so the disk is never re-partitioned.
+#
+# The function never writes to disk: it inspects the disk with lsblk and never
+# touches sfdisk/wipefs/mkfs. One exception — REUSE+LUKS partitions open their
+# pre-existing LUKS container (cryptsetup open, no --type) to verify the inner
+# filesystem. Opening is a reversible device-mapper state change, not a disk
+# write, and happens in both modes: --test-mode performs the same verification
+# so a wrong passphrase is caught before the production run.
+#
+# Mode: "fail" (default) aborts at the first mismatch (production path; set -e
+# propagates the return 1). "report" runs all checks, prints the full mapping
+# table with per-row PASS/FAIL results, and returns 1 if any row failed
+# (--test-mode).
+#
+# Globals (same contract as wipe_and_partition — consumed by chroot_tasks.sh):
+#   TARGET_DISK        — the disk device (e.g., /dev/sda)
+#   PARTITION_PREFIX   — the partition naming prefix
+#   PART_DEVICES[i]    — device path for PART_MOUNTS[i]. Set from the
+#                        lsblk-enumerated on-disk names (authoritative for
+#                        any disk type), not computed from a naming prefix.
+# ---------------------------------------------------------------------------
+map_partitions_for_reuse() {
+    local disk="${1:?map_partitions_for_reuse: disk device required (e.g., /dev/sda)}"
+    local mode="${2:-fail}"
+    local disk_base
+    local num_partitions="${#PART_MOUNTS[@]}"
+    local ondisk=()
+    local row name fs_actual serial_actual
+    local mount fs_expected luks reuse uuid_expected serial_norm uuid_norm
+    local mapper_name inner_fs
+    local failed=0
+    local i
+
+    disk_base=$(basename "${disk}")
+    if ! validate_disk "${disk_base}"; then
+        log_error "map_partitions_for_reuse: disk validation failed, aborting"
+        return 1
+    fi
+
+    TARGET_DISK="${disk}"
+    PARTITION_PREFIX=$(get_partition_prefix "${disk_base}")
+    PART_DEVICES=()
+
+    # Enumerate on-disk partitions ascending by partition number
+    # (name|fs|serial). Ascending order is the positional-mapping contract;
+    # sort numerically on the trailing partition number (sda1..sda99,
+    # nvme0n1p1..p99).
+    mapfile -t ondisk < <(
+        lsblk -Pno NAME,TYPE,FSTYPE,UUID "${disk}" 2>/dev/null \
+        | grep 'TYPE="part"' \
+        | sed -E 's/.*NAME="([^"]*)".*FSTYPE="([^"]*)".*UUID="([^"]*)".*/\1|\2|\3/' \
+        | awk -F'|' '{ n = $1; sub(/^.*[^0-9]/, "", n); print n "|" $0 }' \
+        | sort -n -t'|' -k1,1 \
+        | cut -d'|' -f2-
+    )
+
+    log_info "Mapping ${num_partitions} configured partition(s) to on-disk partitions of ${disk} (reuse mode; no writes, REUSE+LUKS containers opened for inner-fs verification)"
+
+    if [ "${#ondisk[@]}" -ne "${num_partitions}" ]; then
+        log_error "map_partitions_for_reuse: partition count mismatch — on-disk=${#ondisk[@]}, config=${num_partitions}"
+        log_error "On-disk partitions (name | fs | serial):"
+        for row in "${ondisk[@]}"; do
+            log_error "  ${row}"
+        done
+        log_error "Config partitions (mount | fs | luks | reuse | uuid):"
+        for ((i = 0; i < num_partitions; i++)); do
+            log_error "  ${PART_MOUNTS[i]} | ${PART_FS[i]:-} | ${PART_LUKS[i]:-} | ${PART_REUSE[i]:-no} | ${PART_UUIDS[i]:-}"
+        done
+        return 1
+    fi
+
+    for ((i = 0; i < num_partitions; i++)); do
+        row="${ondisk[i]}"
+        name="${row%%|*}"
+        fs_actual="${row#*|}"
+        fs_actual="${fs_actual%%|*}"
+        serial_actual="${row##*|}"
+        mount="${PART_MOUNTS[i]}"
+        fs_expected="${PART_FS[i]:-}"
+        luks="${PART_LUKS[i]:-no}"
+        reuse="${PART_REUSE[i]:-no}"
+        uuid_expected="${PART_UUIDS[i]:-}"
+
+        PART_DEVICES+=("/dev/${name}")
+
+        if [[ "${reuse}" != "yes" ]]; then
+            log_info "  ${mount} -> /dev/${name} (will be cleared and reformatted in place)"
+            continue
+        fi
+
+        # REUSE: identity verification, before any write.
+        if [[ "${luks}" == "yes" ]]; then
+            # REUSE+LUKS: on-disk must be a LUKS container, and the inner
+            # filesystem must match once the container is open.
+            if [[ "${fs_actual}" != "crypto_LUKS" ]]; then
+                log_error "map_partitions_for_reuse: REUSE mismatch on ${mount} (/dev/${name}) — fs: expected 'crypto_LUKS', on-disk is '${fs_actual}'"
+                if [[ "${mode}" == "report" ]]; then
+                    failed=1
+                    continue
+                fi
+                return 1
+            fi
+
+            # Open the pre-existing container (reversible device-mapper state
+            # change, no disk write). The mapper name matches what
+            # open_luks_partitions creates, so an already-active mapper (e.g.
+            # from a prior --test-mode run) is reused, not re-opened.
+            mapper_name="luks-$(_luks_name_from_mount "${mount}")"
+            if cryptsetup status "${mapper_name}" >/dev/null 2>&1; then
+                log_info "  REUSE LUKS mapper ${mapper_name} already active — skipping open"
+            elif ! _luks_open_with_credentials "/dev/${name}" "${mapper_name}"; then
+                log_error "map_partitions_for_reuse: REUSE LUKS open failed on ${mount} (/dev/${name}) — wrong passphrase or no matching key (mapper: ${mapper_name})"
+                if [[ "${mode}" == "report" ]]; then
+                    failed=1
+                    continue
+                fi
+                return 1
+            fi
+            inner_fs=$(blkid -s TYPE -o value "/dev/mapper/${mapper_name}" 2>/dev/null || true)
+            if [[ "${inner_fs}" != "${fs_expected}" ]]; then
+                log_error "map_partitions_for_reuse: REUSE mismatch on ${mount} (/dev/mapper/${mapper_name}) — inner fs: expected '${fs_expected}', on-disk is '${inner_fs}'"
+                if [[ "${mode}" == "report" ]]; then
+                    failed=1
+                    continue
+                fi
+                return 1
+            fi
+            log_info "  REUSE LUKS container /dev/${name} opened (mapper: ${mapper_name}); inner fs ${inner_fs} == ${fs_expected}"
+        elif [[ "${fs_actual}" != "${fs_expected}" ]]; then
+            log_error "map_partitions_for_reuse: REUSE mismatch on ${mount} (/dev/${name}) — fs: expected '${fs_expected}', on-disk is '${fs_actual}'"
+            if [[ "${mode}" == "report" ]]; then
+                failed=1
+                continue
+            fi
+            return 1
+        fi
+
+        # Serial check: case-insensitive, dashes stripped, uniform across
+        # filesystem types (ext4/xfs/btrfs fs UUID, crypto_LUKS container
+        # UUID, vfat volume serial).
+        serial_norm="${serial_actual,,}"
+        serial_norm="${serial_norm//-/}"
+        uuid_norm="${uuid_expected,,}"
+        uuid_norm="${uuid_norm//-/}"
+        if [[ "${serial_norm}" != "${uuid_norm}" ]]; then
+            log_error "map_partitions_for_reuse: REUSE mismatch on ${mount} (/dev/${name}) — serial: expected '${uuid_expected}', on-disk is '${serial_actual}'"
+            if [[ "${mode}" == "report" ]]; then
+                failed=1
+                continue
+            fi
+            return 1
+        fi
+
+        if [[ "${luks}" == "yes" ]]; then
+            log_info "  ${mount} -> /dev/${name} | outer fs: crypto_LUKS | inner fs: ${inner_fs} == ${fs_expected} PASS | serial: ${uuid_expected} == ${serial_actual} PASS"
+        else
+            log_info "  ${mount} -> /dev/${name} | fs: ${fs_actual} == ${fs_expected} PASS | serial: ${uuid_expected} == ${serial_actual} PASS"
+        fi
+    done
+
+    if [[ "${failed}" -eq 1 ]]; then
+        return 1
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _clear_device_in_place()
+# ---------------------------------------------------------------------------
+# Clears a device's filesystem signature in place (reuse mode: non-REUSE
+# data partitions and the code-appended swap). wipefs failure is
+# non-fatal: the format step that follows (`mkfs -F` / `mkswap`) is the
+# real enforcement point.
+#
+# Arguments:
+#   $1 - device to clear
+#   $2 - context label for the log lines ("non-REUSE partition", "swap partition")
+# ---------------------------------------------------------------------------
+_clear_device_in_place() {
+    local device="$1"
+    local context="$2"
+
+    log_info "Clearing ${device} in place (reuse mode, ${context})..."
+    if ! wipefs -a "${device}" 2>/dev/null; then
+        log_warn "wipefs on ${device} failed (non-fatal — the next format step enforces)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # format_partitions()
 # ---------------------------------------------------------------------------
 # Formats each partition with the appropriate filesystem.
@@ -408,7 +666,7 @@ wipe_and_partition() {
 # ---------------------------------------------------------------------------
 format_partitions() {
     local num_partitions="${#PART_MOUNTS[@]}"
-    local i mount_point fs_type luks device luks_name
+    local i mount_point fs_type luks device luks_name reuse
 
     if [[ "${#PART_DEVICES[@]}" -eq 0 ]]; then
         log_error "format_partitions: PART_DEVICES is empty — run wipe_and_partition first"
@@ -436,6 +694,19 @@ format_partitions() {
             log_info "Formatting LUKS partition ${mount_point} (${device}) as ${fs_type}..."
         else
             log_info "Formatting ${mount_point} (${device}) as ${fs_type}..."
+        fi
+
+        # Reuse mode: REUSE partitions were identity-verified at mapping —
+        # keep the existing filesystem, skip mkfs. Non-REUSE partitions on
+        # the reused disk are cleared in place, then formatted as normal
+        # (mkfs -F is the real gate if wipefs fails).
+        if [[ "${REUSE_MODE:-false}" == "true" ]]; then
+            reuse="${PART_REUSE[i]:-no}"
+            if [[ "${reuse}" == "yes" ]]; then
+                log_info "Reusing ${mount_point} (${device}) — identity verified at mapping, skipping format"
+                continue
+            fi
+            _clear_device_in_place "${device}" "non-REUSE partition"
         fi
 
         # Format based on filesystem type
@@ -485,7 +756,8 @@ format_partitions() {
 # ---------------------------------------------------------------------------
 # Formats swap partitions using mkswap.
 # Sets the global SWAP_UUID variable to the UUID of the first swap partition.
-# Must be called AFTER wipe_and_partition() (PART_DEVICES must be populated).
+# Must be called AFTER wipe_and_partition() or map_partitions_for_reuse()
+# (PART_DEVICES must be populated).
 #
 # Returns:
 #   0 on success
@@ -509,6 +781,12 @@ format_swap_partitions() {
         device="${PART_DEVICES[$i]}"
 
         if [[ "${fs_type}" == "linux-swap" ]]; then
+            # Reuse mode: the code-appended swap is never REUSE; clear the
+            # old swap signature in place before mkswap (mkswap is the real
+            # gate if wipefs fails).
+            if [[ "${REUSE_MODE:-false}" == "true" ]]; then
+                _clear_device_in_place "${device}" "swap partition"
+            fi
             log_info "Formatting swap partition ${mount_point} (${device})..."
             if ! mkswap -L swap "${device}"; then
                 log_error "format_swap_partitions: Failed to format ${mount_point} as swap"
@@ -655,7 +933,7 @@ _adjust_partition_sizes_for_swap() {
 # ---------------------------------------------------------------------------
 format_luks_partitions() {
     local num_partitions="${#PART_MOUNTS[@]}"
-    local i mount_point luks device luks_name
+    local i mount_point luks reuse device luks_name
 
     if [[ "${#PART_DEVICES[@]}" -eq 0 ]]; then
         log_error "format_luks_partitions: PART_DEVICES is empty — run wipe_and_partition first"
@@ -669,7 +947,13 @@ format_luks_partitions() {
         luks="${PART_LUKS[$i]}"
         device="${PART_DEVICES[$i]}"
 
+        reuse="${PART_REUSE[$i]:-no}"
+
         if [[ "${luks}" == "yes" ]]; then
+            if [[ "${reuse}" == "yes" ]]; then
+                log_info "Reusing LUKS container ${device} for ${mount_point} — identity verified at mapping, skipping LUKS format"
+                continue
+            fi
             luks_name=$(_luks_name_from_mount "${mount_point}")
             log_info "Formatting ${device} with LUKS2 (name: ${luks_name})..."
 
@@ -786,21 +1070,30 @@ open_luks_partitions() {
             log_info "Added keyfile (slot 1) to LUKS partition ${device}"
         fi
 
-        # Open the mapper device. Use the passphrase if set (slot 0 for
-        # passphrase-only and combined); otherwise use the raw keyfile (slot 0
-        # for keyfile-only). Piping avoids process-substitution issues.
-        if [[ -n "${LUKS_PASSPHRASE:-}" ]]; then
-            printf '%s' "${LUKS_PASSPHRASE}" | cryptsetup --batch-mode open --type luks2 \
-                --key-file - "${device}" "luks-${luks_name}" || {
-                log_error "open_luks_partitions: Failed to open LUKS mapper for ${mount_point}"
-                return 1
-            }
+        # REUSE: the mapper is already active from map_partitions_for_reuse —
+        # re-opening would fail with "Device already exists", so skip. In fresh
+        # installs the guard is not applied: a pre-existing mapper with this
+        # name is a real error (it would mask a different partition).
+        if [[ "${REUSE_MODE:-false}" == "true" ]] && cryptsetup status "luks-${luks_name}" >/dev/null 2>&1; then
+            log_info "LUKS mapper luks-${luks_name} already active (opened at mapping) — skipping open"
         else
-            cryptsetup --batch-mode open --type luks2 \
-                --key-file "${LUKS_KEYFILE}" "${device}" "luks-${luks_name}" || {
-                log_error "open_luks_partitions: Failed to open LUKS mapper for ${mount_point}"
-                return 1
-            }
+            # Open the mapper device. Use the passphrase if set (slot 0 for
+            # passphrase-only and combined); otherwise use the raw keyfile
+            # (slot 0 for keyfile-only). Piping avoids
+            # process-substitution issues.
+            if [[ -n "${LUKS_PASSPHRASE:-}" ]]; then
+                printf '%s' "${LUKS_PASSPHRASE}" | cryptsetup --batch-mode open --type luks2 \
+                    --key-file - "${device}" "luks-${luks_name}" || {
+                    log_error "open_luks_partitions: Failed to open LUKS mapper for ${mount_point}"
+                    return 1
+                }
+            else
+                cryptsetup --batch-mode open --type luks2 \
+                    --key-file "${LUKS_KEYFILE}" "${device}" "luks-${luks_name}" || {
+                    log_error "open_luks_partitions: Failed to open LUKS mapper for ${mount_point}"
+                    return 1
+                }
+            fi
         fi
 
         if [[ -e "/dev/mapper/luks-${luks_name}" ]]; then
@@ -970,7 +1263,8 @@ mount_swap_partitions() {
 #
 # For a btrfs partition:
 #   1. Mount raw btrfs (or LUKS mapper) to tmp location
-#   2. Create subvolume if PART_SUBVOLS is set
+#   2. Create subvolume if PART_SUBVOLS is set (create-if-missing: an
+#      existing subvolume is reused; a real create failure is an error)
 #   3. Unmount tmp
 #   4. Mount subvolume at mount point
 #
@@ -1012,11 +1306,23 @@ _mount_btrfs_partition() {
         return 1
     fi
 
-    # Create subvolume if defined
+    # Create subvolume if defined — create-if-missing: a subvolume already on
+    # the device is reused; a real create failure is reported (not silently
+    # swallowed), so a REUSE btrfs partition with a missing subvolume fails
+    # loudly instead of mounting the wrong filesystem state.
     if [[ -n "${subvol_name}" ]]; then
-        log_info "Creating btrfs subvolume ${subvol_name}..."
-        btrfs subvolume create "${btrfs_tmp}/${subvol_name}" 2>/dev/null || true
-        log_info "Created subvolume: ${subvol_name} -> ${mount_point}"
+        if [[ -d "${btrfs_tmp}/${subvol_name}" ]]; then
+            log_info "Subvolume ${subvol_name} already exists — reusing"
+        else
+            log_info "Creating btrfs subvolume ${subvol_name}..."
+            if ! btrfs subvolume create "${btrfs_tmp}/${subvol_name}"; then
+                log_error "_mount_btrfs_partition: Failed to create btrfs subvolume ${subvol_name} on ${device}"
+                umount "${btrfs_tmp}" 2>/dev/null || true
+                rmdir "${btrfs_tmp}" 2>/dev/null || true
+                return 1
+            fi
+            log_info "Created subvolume: ${subvol_name} -> ${mount_point}"
+        fi
     fi
 
     # Unmount tmp and clean up
@@ -1044,7 +1350,7 @@ _mount_btrfs_partition() {
 }
 
 # NOTE: unmounting is handled by _teardown() in install.sh (children-before-
-# parents via /proc/mounts) and _pre_install_unmount() for reinstall; the
+# parents via /proc/mounts) and _pre_install_unmount() for reinstall/reuse; the
 # previous unmount_filesystems()/ _unmount_btrfs_partitions() helpers were dead
 # code (never called) and were removed.
 
