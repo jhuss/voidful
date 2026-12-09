@@ -16,7 +16,7 @@ voidful uses a **system clone** approach (similar to `void-installer --source=lo
 6. **Chroot configuration** — 20-step sequence: hostname, locale, keymap, timezone, issue, passwords, user + sudo, runit services, network, LUKS keyfile + crypttab, initramfs rebuild (dracut), GRUB installation, swap file, btrfs default subvolume, fstab generation.
 7. **Post-install script** — run `POST_INSTALLATION_SCRIPT` (example configs point it at `post_install/index.sh`, which runs the `grub_theme` + `update_os` tasks in the chroot) before teardown, while the target is still mounted and LUKS mappers are open; skipped when unset.
 8. **Teardown** — unmount filesystems, close LUKS mappers, sync.
-9. **End-action** — `shutdown` (default), `reboot`, or `none`.
+9. **End-action** — `none` (default), `shutdown`, or `reboot`.
 
 No network access is needed at any point: the installed system is the live ISO's own rootfs — no packages are ever downloaded (the ISO only carries repodata metadata, which is never used for installation), and cleanup only *removes* unnecessary live-environment packages.
 
@@ -49,7 +49,7 @@ The installer only uses binaries pre-packaged in the live ISO (`sfdisk`, `mkfs.*
    ```bash
    sudo ./install.sh --config configs/example-uefi.conf --target-disk /dev/sda
    ```
-   The installer wipes the target disk, installs, and by default powers the machine off. Use `--end-action reboot` to reboot instead.
+   The installer wipes the target disk, installs, and by default leaves the machine running. Use `--end-action reboot` to reboot or `--end-action shutdown` to power off instead.
 
 A full log of the run is written to `/var/log/voidful.log` on the live system.
 
@@ -88,7 +88,7 @@ There is no `$CONFIG_FILE` environment variable and no directory-scan fallback.
 |---|---|---|
 | `TARGET_DISK` | — | Target disk (e.g., `/dev/sda`) |
 | `TARGET_DIR` | `/mnt` | Mount point for the root partition |
-| `END_ACTION` | `shutdown` | `shutdown` (default), `reboot`, or `none` |
+| `END_ACTION` | `none` | `none` (default), `shutdown`, or `reboot` |
 | `BOOTLOADER` | `grub` | `grub` or `none` |
 | `SWAP_TYPE` | — | `partition`, `file`, or `none` |
 | `SWAP_SIZE` | — | Absolute size, e.g. `4G` (no `+` prefix, no `T` suffix) |
@@ -172,7 +172,7 @@ Environment variables act as a fallback for values the config file does not set.
 | `--config FILE` | Path to configuration file |
 | `--target-disk DISK` | Target disk device (e.g., `/dev/sda`; `/dev/` prefix optional) |
 | `--target-dir DIR` | Mount point for root partition (default `/mnt`) |
-| `--end-action ACTION` | `shutdown` (default), `reboot`, `none` |
+| `--end-action ACTION` | `none` (default), `shutdown`, `reboot` |
 | `--bootloader LOADER` | `grub` (default) or `none` |
 | `--dry-run` | Validate configuration and exit without touching the disk |
 | `--test-mode` | Print the full operational plan (sfdisk layout, mounts, tar command, chroot steps) without performing any operation; in Reuse Mode prints the partition mapping plan instead (REUSE+LUKS containers may be opened — device-mapper state only, no disk writes) |
@@ -184,9 +184,9 @@ Environment variables act as a fallback for values the config file does not set.
 
 All end actions run **after** teardown (unmount + LUKS close + sync):
 
-- `shutdown` — power off (default)
+- `none` — leave the system running (default)
+- `shutdown` — power off
 - `reboot` — reboot
-- `none` — leave the system running
 
 `END_ACTION` is power actions only. Post-install work that needs the installed
 system (e.g. copying a GRUB theme into `/boot/grub/themes/`) goes in the

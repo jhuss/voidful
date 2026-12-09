@@ -76,7 +76,7 @@ The installer follows a strict policy for `${TARGET_DIR}` (the mount point for t
 | Scenario | Action |
 |----------|--------|
 | **Installation fails** | `${TARGET_DIR}` is **NOT** deleted. The filesystem is unmounted, but the directory and its contents remain for user inspection. |
-| **Installation succeeds** | `${TARGET_DIR}` is **NOT** deleted. The `END_ACTION` (shutdown/reboot) handles the final state. |
+| **Installation succeeds** | `${TARGET_DIR}` is **NOT** deleted. The `END_ACTION` handles the final state (`none` (default) leaves the system running; `shutdown`/`reboot` power off or reboot). |
 | **Signal interruption** (Ctrl+C) | `${TARGET_DIR}` is **NOT** deleted. Only unmount is performed. |
 
 **Rationale:** The target directory contains the partially or fully installed system. Deleting it would destroy the user's work and make debugging impossible.

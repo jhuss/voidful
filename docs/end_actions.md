@@ -2,9 +2,9 @@
 
 After installation completes, support configurable post-install behavior via the `END_ACTION` variable:
 
-- `shutdown` (default): run `poweroff` (unmount + sync already done by Teardown step)
+- `none` (default): do nothing — the system is left running with no action (the installer simply exits `0`)
+- `shutdown`: run `poweroff` (unmount + sync already done by Teardown step)
 - `reboot`: run `reboot` (unmount + sync already done by Teardown step)
-- `none`: do nothing — the system is left running with no action (the installer simply exits `0`)
 
 `END_ACTION` is power actions only. Post-install work that needs the installed
 system (e.g. copying a GRUB theme into `/boot/grub/themes/`) belongs in the

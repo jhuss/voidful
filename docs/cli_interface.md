@@ -15,7 +15,7 @@ The installer accepts command-line arguments to override configuration values an
 | `--config FILE` | Path to configuration file | `CONFIG_FILE` (default: `configs/example-uefi.conf`) |
 | `--target-disk DISK` | Target disk device (e.g., `/dev/sda`) | `TARGET_DISK` |
 | `--target-dir DIR` | Mount point for root partition | `TARGET_DIR` (default: `/mnt`) |
-| `--end-action ACTION` | Post-install action | `END_ACTION` (default: `shutdown`) |
+| `--end-action ACTION` | Post-install action | `END_ACTION` (default: `none`) |
 | `--bootloader LOADER` | Bootloader to install (`grub` or `none`) | `BOOTLOADER` (default: `grub`) |
 | `--dry-run` | Validate config and exit without installing | N/A (no root required; runs before pre-flight) |
 | `--test-mode` | Generate full operational plan without performing operations (one reversible exception: `REUSE`+LUKS containers may be opened for identity verification — device-mapper state only, no disk writes; `docs/luks.md`) | N/A |

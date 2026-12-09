@@ -41,7 +41,7 @@ export SCRIPT_DIR
 TARGET_DISK=""
 TARGET_DIR="/mnt"
 CONFIG_FILE=""
-END_ACTION="shutdown"
+END_ACTION="none"
 BOOTLOADER="grub"
 DRY_RUN=false
 TEST_MODE=false
@@ -165,7 +165,7 @@ Options:
   --config FILE          Path to configuration file
   --target-disk DISK     Target disk device (e.g., /dev/sda)
   --target-dir DIR       Mount point for root partition (default: /mnt)
-  --end-action ACTION    Post-install action: shutdown (default), reboot, none
+  --end-action ACTION    Post-install action: none (default), shutdown, reboot
   --bootloader LOADER    Bootloader: grub (default) or none
   --dry-run              Validate config and exit without installing
   --test-mode            Generate full operational plan without performing operations

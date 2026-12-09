@@ -240,14 +240,14 @@ The default user account on the Void Linux live ISO (`anon`). Removed during pos
 ## 9. End-Actions
 
 ### End-Action
-The configurable post-install power behavior after teardown completes. Set via `END_ACTION` variable (`shutdown` (default), `reboot`, `none`). Post-install work that needs the installed system is done by the `POST_INSTALLATION_SCRIPT` stage, which runs **before** teardown.
+The configurable post-install power behavior after teardown completes. Set via `END_ACTION` variable (`none` (default), `shutdown`, `reboot`). Post-install work that needs the installed system is done by the `POST_INSTALLATION_SCRIPT` stage, which runs **before** teardown.
 
 ### End-Action Modes
 | Mode | Description | Context |
 |------|-------------|---------|
-| `shutdown` | Run `poweroff` | Default |
+| `shutdown` | Run `poweroff` | — |
 | `reboot` | Run `reboot` | — |
-| `none` | Do nothing — leave the system running (no action) | — |
+| `none` | Do nothing — leave the system running (no action) | Default |
 
 ### POST_INSTALLATION_SCRIPT
 Optional variable: path to a bash script executed in a subprocess by `stage_post_install()` before `stage_teardown()` (target still mounted, LUKS mappers open). Unset: the stage is skipped; missing file: hard error (exit 1); a non-zero exit propagates under `set -e`.

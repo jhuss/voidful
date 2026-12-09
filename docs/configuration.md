@@ -7,7 +7,7 @@ Configuration files are shell-sourceable and use a function-based approach for p
 ```bash
 TARGET_DISK="/dev/sda"           # Target disk for installation
 TARGET_DIR="/mnt"                # Mount point for root partition
-END_ACTION="shutdown"            # shutdown, reboot, none
+END_ACTION="none"                # none, shutdown, reboot
 BOOTLOADER="grub"                # "grub" or "none"
 SWAP_TYPE="partition"            # "partition", "file", or "none"
 SWAP_SIZE="4G"                   # Swap size (partition or file)
@@ -217,7 +217,7 @@ See `docs/user_config.md` for complete sudo configuration details.
 ## Validation Rules
 
 1. `TARGET_DISK` must be set and point to a valid block device — checked in the pre-flight stage (`stage_preflight`, exit code `2`), not during config validation
-2. `END_ACTION` must be one of: `shutdown`, `reboot`, `script`, `func`, `none`. **Not validated during config load** — an unknown value is only caught in the end-action stage (exit code `9`)
+2. `END_ACTION` must be one of: `none` (default), `shutdown`, `reboot`. **Not validated during config load** — an unknown value is only caught in the end-action stage (exit code `9`)
 3. `SWAP_TYPE` must be one of: `partition`, `file`, or `none`
 4. `SWAP_SIZE` is used when `SWAP_TYPE` is `"partition"` or `"file"`; it is ignored when `SWAP_TYPE` is `"none"`
 5. At least one of `LUKS_PASSPHRASE` or `LUKS_KEYFILE` must be exported when any partition has `--luks "yes"` (both can be set for passphrase + keyfile fallback). With 2+ LUKS partitions, a LUKS root, `LUKS_PASSPHRASE` set and `LUKS_KEYFILE` unset, the installer runs in **single-prompt mode**: the boot prompt appears once instead of once per partition (see `docs/luks.md`)
