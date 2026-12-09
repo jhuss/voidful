@@ -55,7 +55,7 @@ A full log of the run is written to `/var/log/voidful.log` on the live system.
 
 ### Safety
 
-- The installer **destroys all data on `TARGET_DISK`**. Verify the device with `lsblk` before running.
+- The installer **destroys all data on `TARGET_DISK`** (except partitions declared `--reuse "yes"` — see Reuse Mode in `docs/configuration.md`). Verify the device with `lsblk` before running.
 - Pre-flight checks confirm you are root and that the target disk is a valid block device (and not the CD-ROM drive `sr0`).
 - Interrupting the installer (Ctrl-C / SIGTERM) triggers clean unmount + LUKS close and exits with code `8`.
 
@@ -65,10 +65,10 @@ A full log of the run is written to `/var/log/voidful.log` on the live system.
 
 In this order:
 
-1. `--config FILE` (explicit path)
-2. `$CONFIG_FILE` environment variable
-3. `configs/example-uefi.conf` (default)
-4. First `configs/*.conf` in alphabetical order
+1. `--config FILE` (explicit path via CLI)
+2. `configs/example-uefi.conf` (default, when `--config` is not given)
+
+There is no `$CONFIG_FILE` environment variable and no directory-scan fallback.
 
 ### Example config files
 
@@ -80,6 +80,7 @@ In this order:
 | `configs/example-encrypted.conf` | UEFI + LUKS: encrypted root, unencrypted `/boot` + `/boot/efi` |
 | `configs/example-encrypted-btrfs.conf` | UEFI + dual LUKS Btrfs: encrypted `/` and `/home` |
 | `configs/example-minimal.conf` | Root partition + swap, no regular user |
+| `configs/example-reuse.conf` | Reuse Mode: reinstall in place, preserving a `--reuse` data partition (`/data`) |
 
 ### Global settings
 
@@ -130,6 +131,8 @@ define_partition \
 | `--fs` | yes | `ext4`, `btrfs`, `vfat`, `xfs` |
 | `--luks` | no | `yes`/`no` (default `no`) |
 | `--subvol` | no | Btrfs subvolume (e.g., `@`, `@home`) |
+| `--reuse` | no | `yes`/`no` (default `no`) — keep the on-disk partition and its data; forbidden on `/`; requires `--uuid` |
+| `--uuid` | no | Identity token of a `--reuse "yes"` partition: 32-hex serial (ext4/xfs/btrfs), 36-char dashed UUID (LUKS container), or 4-4-hex volume serial (vfat); required with `--reuse` |
 
 Layout rules enforced by validation:
 
@@ -172,8 +175,8 @@ Environment variables act as a fallback for values the config file does not set.
 | `--end-action ACTION` | `shutdown` (default), `reboot`, `none` |
 | `--bootloader LOADER` | `grub` (default) or `none` |
 | `--dry-run` | Validate configuration and exit without touching the disk |
-| `--test-mode` | Print the full operational plan (sfdisk layout, mounts, tar command, chroot steps) without performing any operation |
-| `--reinstall` | Reinstall over an existing installation (unmounts partitions and closes LUKS mappers first) |
+| `--test-mode` | Print the full operational plan (sfdisk layout, mounts, tar command, chroot steps) without performing any operation; in Reuse Mode prints the partition mapping plan instead (REUSE+LUKS containers may be opened — device-mapper state only, no disk writes) |
+| `--reinstall` | Reinstall over an existing installation (unmounts partitions, LUKS sub-device mounts, and LUKS mappers, and swaps off the target's swap, first) |
 | `--verbose` | Debug-level logging |
 | `--help` / `--version` | Help / version |
 

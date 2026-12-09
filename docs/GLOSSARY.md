@@ -227,10 +227,10 @@ XBPS configuration copied from `/etc/xbps.d` to `${TARGET_DIR}/etc/xbps.d` befor
 ## 8. Cleanup & Teardown
 
 ### Teardown
-The pipeline stage (step 8) that reverses all mount operations: unmounts `${TARGET_DIR}` recursively, closes LUKS mapper devices, and syncs filesystem buffers.
+The pipeline stage (step 8) that reverses all mount operations: flushes the installer log to the target, swaps off the swapfile, unmounts nested mount points deepest-first (via `/proc/mounts`), closes LUKS mapper devices on the target disk, and syncs filesystem buffers. Implemented by `_teardown()`.
 
 ### Unmount Order
-Reverse of mount order: dependent subvolumes first, then root, then EFI. Performed via `umount -R "${TARGET_DIR}"`.
+Reverse of mount order: dependent subvolumes first, then root, then EFI. Implemented by `_teardown()`: `/proc/mounts` entries under `${TARGET_DIR}` sorted reverse-lexicographically (deepest-first), then the root mount. See `docs/partitioning.md` (Unmount Order).
 
 ### Live User
 The default user account on the Void Linux live ISO (`anon`). Removed during post-clone cleanup via `userdel -r`.

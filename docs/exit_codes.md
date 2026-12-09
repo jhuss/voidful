@@ -23,7 +23,7 @@ Standardized exit codes produced by the installer:
 | Code | Module | Function / location |
 |------|--------|----------|
 | `1` | `lib/config.sh` | `validate_config()` (also `run_dry_run()`) |
-| `1` | `lib/*.sh` (all) | Any stage failure: `wipe_and_partition()`, `format_luks_partitions()`, `open_luks_partitions()`, `mount_filesystems()`, `clone_system()`, `cleanup_packages()`, `configure_chroot()` (incl. `_install_grub()`), `stage_teardown()` |
+| `1` | `lib/*.sh` (all) | Any stage failure: `wipe_and_partition()`, `format_luks_partitions()`, `open_luks_partitions()`, `mount_filesystems()`, `map_partitions_for_reuse()` (Reuse Mode mapping — aborts before any disk write), `clone_system()`, `cleanup_packages()`, `configure_chroot()` (incl. `_install_grub()`), `stage_teardown()` |
 | `1` | `install.sh` | `stage_post_install()` — missing post-install script |
 | `2` | `lib/hardware.sh` | `validate_disk()` (checked in `stage_preflight()`) |
 | `3` | `install.sh` | root check in `stage_preflight()` |

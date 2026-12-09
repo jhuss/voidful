@@ -134,7 +134,7 @@ set -euo pipefail
 
 ### Error Handling & Cleanup Hooks
 
-- Use `trap` routines to ensure clean unmounting (`umount -R "${TARGET_DIR}"`) on script interruption or exit.
+- Use `trap` routines to ensure clean unmounting and LUKS close (`_teardown()`) on script interruption or exit.
 - Provide clear exit codes (`exit 1` for validation failure, `exit 0` on success). See `docs/exit_codes.md` for the complete reference.
 - **PIPE signal**: Add `PIPE` to the signal trap to prevent pipeline interruptions from bypassing cleanup routines. See `docs/signal_handling.md`.
 

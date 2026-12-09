@@ -66,4 +66,4 @@ The `stage_end_action()` function executes the configured post-install action ba
 
 ### Double Unmount Handling
 
-The signal handler (`trap_cleanup`) calls `umount -R "${TARGET_DIR}"` on interruption. The Teardown step (step 8) also calls `umount -R` on normal completion. The `|| true` guard ensures that if `trap_cleanup` has already unmounted, the Teardown step will fail silently. `stage_end_action()` does **NOT** call unmount — it only executes the configured action. See `docs/signal_handling.md` for more details.
+The signal handler (`trap_cleanup`) delegates to `_teardown()` on interruption; the Teardown step (step 8, `stage_teardown()`) runs the same `_teardown()` on normal completion (`MOUNTS_UNMOUNTED` guard). The `|| true` guards ensure that if cleanup has already run, the second pass fails silently. `stage_end_action()` does **NOT** unmount — it only executes the configured action. See `docs/signal_handling.md` for more details.

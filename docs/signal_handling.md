@@ -38,16 +38,24 @@ With `set -u` (treat unset variables as errors), all variable references inside 
 
 ## Cleanup Order
 
-1. Unmount `${TARGET_DIR:-}` recursively (`umount -R`)
-2. Close LUKS mapper devices (if open)
-3. Sync filesystem buffers
-4. Exit with appropriate code
+`trap_cleanup` (signal/EXIT path) and `stage_teardown` both delegate to
+`_teardown()` (`install.sh`), guarded by `MOUNTS_UNMOUNTED` so cleanup runs
+at most once:
+
+1. Flush the installer log to the target (`${TARGET_DIR}/var/log/voidful.log`, `findmnt`-guarded)
+2. `swapoff` the swapfile when present (`${TARGET_DIR}/swapfile`)
+3. Unmount nested mount points **deepest-first**: `/proc/mounts` entries under `${TARGET_DIR}`, reverse-lexicographic (children before parents), then `${TARGET_DIR}` itself
+4. Close LUKS mapper devices whose backing device is on the target disk
+5. Sync filesystem buffers
+6. Exit with appropriate code
+
+See `docs/partitioning.md` (Unmount Order) and `docs/clone_mode.md` (Phase 4: Teardown).
 
 ## Double Unmount Handling
 
-Both the signal path and the Teardown step (step 8 in the pipeline, `stage_teardown`) call `umount` on the same mount points. The `|| true` guards ensure that any double-unmount attempts fail silently.
+Both the signal path (`trap_cleanup`) and the Teardown step (`stage_teardown`, step 8) delegate to the same `_teardown()`; the `MOUNTS_UNMOUNTED` flag plus `|| true` guards ensure that a second pass fails silently.
 
-> **Note:** The `stage_end_action()` function does **NOT** call `umount -R`. It only executes the configured post-install action (shutdown, reboot, or none) after the Teardown step has already unmounted the filesystem. See `docs/end_actions.md` for details.
+> **Note:** The `stage_end_action()` function does **NOT** unmount. It only executes the configured post-install action (shutdown, reboot, or none) after the Teardown step has already unmounted the filesystem. See `docs/end_actions.md` for details.
 
 ## Exit Code Handling
 
