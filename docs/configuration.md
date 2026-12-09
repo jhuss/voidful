@@ -190,6 +190,7 @@ TEXTCONSOLE="0"
 | `TIMEZONE` | No | `""` (system default) | Timezone name under /usr/share/zoneinfo |
 | `ROOT_PASS` | No | skipped (not set) | Root password (env var or config; no interactive prompt) |
 | `CREATE_USER` | No | `no` | `yes` or `no` — whether to create a regular user |
+| `CREATE_USER_GROUP` | No | `no` | `yes` or `no` — create a group named after `USER_LOGIN` and make it the user's primary group; `users` moves to supplementary groups. Only consulted when `CREATE_USER="yes"` |
 | `USER_LOGIN` | Conditional | — | Login username (required if `CREATE_USER="yes"`) |
 | `USERNAME` | No | `${USER_LOGIN}` | Display name / GECOS comment (defaults to `USER_LOGIN` if unset) |
 | `USER_PASS` | Conditional | skipped (not set) | Regular user password (env var or config; no interactive prompt) |
@@ -207,7 +208,7 @@ When `TEXTCONSOLE` is set to a truthy value (`1`, `yes`, `true`, or `on`, case-i
 
 ### Sudo Access
 
-When `CREATE_USER="yes"`, the user is created with `-G "${USER_GROUPS}"` (default `wheel`). Sudo configuration is unconditional and does not depend on the user's groups:
+When `CREATE_USER="yes"`, the user is created with the shared `users` group as primary group and `-G "${USER_GROUPS}"` (default `wheel`). With `CREATE_USER_GROUP="yes"`, the primary group is `<USER_LOGIN>` (created when absent) and `users` is appended to the supplementary groups. Sudo configuration is unconditional and does not depend on the user's groups:
 
 - `/etc/sudoers.d/wheel` is always written with `%wheel ALL=(ALL) SETENV: ALL` (and `chmod 0440` applied), so any user in the `wheel` group can run sudo.
 - No per-user sudoers file is created and no `visudo -c` check is run.
@@ -236,11 +237,12 @@ See `docs/user_config.md` for complete sudo configuration details.
 18. When TIMEZONE is set, /usr/share/zoneinfo/${TIMEZONE} must exist as a regular file (validated in stage 2, before any disk operation)
 19. `--reuse "yes"` is forbidden on the root partition — the clone is a tar merge and would leave stale files on a reused `/`
 20. `--uuid` is required on every `--reuse "yes"` partition
-21. `--uuid` on a non-`--reuse` partition is an error (fail-fast)
-22. The `--uuid` token is format-checked against three shapes (32-hex serial, 36-char dashed UUID, 4-4-hex volume serial); its **value** is verified only at mapping time, keeping the dry run disk-free
-23. `REUSE_MODE` (any partition `--reuse "yes"`) skips the size checks (rules 8–9): `--size` is accepted but ignored, and mid-list empty sizes are not rejected
-24. Array length consistency: `PART_SIZES`, `PART_FS`, `PART_LUKS`, `PART_REUSE`, and `PART_UUIDS` are each checked against `PART_MOUNTS`
-25. `REUSE` and `LUKS` may coexist on a partition — subject to the credentials check (rule 5)
+21. `CREATE_USER_GROUP` is not value-validated (anything but `yes` behaves as `no`); with `yes`, the per-user group is created only when absent (idempotent on reinstall) and `users` is added to the supplementary groups unless already listed or equal to the login name
+22. `--uuid` on a non-`--reuse` partition is an error (fail-fast)
+23. The `--uuid` token is format-checked against three shapes (32-hex serial, 36-char dashed UUID, 4-4-hex volume serial); its **value** is verified only at mapping time, keeping the dry run disk-free
+24. `REUSE_MODE` (any partition `--reuse "yes"`) skips the size checks (rules 8–9): `--size` is accepted but ignored, and mid-list empty sizes are not rejected
+25. Array length consistency: `PART_SIZES`, `PART_FS`, `PART_LUKS`, `PART_REUSE`, and `PART_UUIDS` are each checked against `PART_MOUNTS`
+26. `REUSE` and `LUKS` may coexist on a partition — subject to the credentials check (rule 5)
 
 ### Disk Size Validation
 

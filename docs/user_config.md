@@ -55,16 +55,20 @@ If `ROOT_PASS` is empty, the root password is **skipped** (a `log_info` message 
 When `CREATE_USER="yes"`, the installer executes the following steps inside chroot:
 
 1. **Validate username**: Check against `^[a-z][a-z0-9_-]{0,31}$` (chroot stage)
-2. **Create user**: Single `useradd` command with primary group, groups and comment
-3. **Set password**: Via `chpasswd -c SHA512` (skipped with a log message when `USER_PASS` is unset)
-4. **Set home ownership**: `chown -R ${USER_LOGIN}:` on `/home/${USER_LOGIN}` (no `chmod 700` is applied)
+2. **Create primary group** (only when `CREATE_USER_GROUP="yes"`): `groupadd ${USER_LOGIN}` when the group is absent (idempotent on reinstall); `users` is appended to the supplementary groups unless already listed or equal to the login name. Default (`"no"`): primary group is the shared `users` group, no `<login>` group is created
+3. **Create user**: Single `useradd` command with primary group, groups and comment
+4. **Set password**: Via `chpasswd -c SHA512` (skipped with a log message when `USER_PASS` is unset)
+5. **Set home ownership**: `chown -R ${USER_LOGIN}:` on `/home/${USER_LOGIN}` (no `chmod 700` is applied)
 
 ### Example
 
 ```bash
+# CREATE_USER_GROUP="no" (default): shared primary group
 chroot "${TARGET_DIR}" useradd -m -g users -G "wheel" -s "/bin/bash" -c "Juan Perez" "juan"
-chroot "${TARGET_DIR}" sh -c "printf '%s\n' 'juan:${USER_PASS}' | chpasswd -c SHA512"
-chown -R juan: "${TARGET_DIR}/home/juan"
+
+# CREATE_USER_GROUP="yes": per-user primary group, 'users' supplementary
+chroot "${TARGET_DIR}" groupadd "juan"
+chroot "${TARGET_DIR}" useradd -m -g juan -G "wheel,users" -s "/bin/bash" -c "Juan Perez" "juan"
 ```
 
 ## Sudo Configuration
@@ -97,6 +101,7 @@ The installer configures sudo access for the `wheel` group inside chroot. The co
 | Username format | `^[a-z][a-z0-9_-]{0,31}$` (chroot stage) | "Invalid username format" |
 | `USER_LOGIN` set when `CREATE_USER="yes"` | Required for user creation; when unset, user creation is **silently skipped** with a log message (no error) | — |
 | `USER_GROUPS` validation | **Not performed** — `useradd -G` failures are logged but non-fatal | — |
+| CREATE_USER_GROUP | **Not performed** — anything but "yes" behaves as "no"; consulted only when CREATE_USER="yes" | — |
 | Password | `USER_PASS`/`ROOT_PASS` used as-is when set; no length check; skipped when unset | — |
 
 ## Chroot Preparation (Ordered Steps)
@@ -171,7 +176,7 @@ All configuration steps inside the chroot environment, in order:
 | 6 | Configure timezone | `ln -sf /usr/share/zoneinfo/${TIMEZONE} /etc/localtime` (only when TIMEZONE is set) |
 | 7 | Set issue file | Write custom `/etc/issue` content |
 | 8 | Set root password | Via `chpasswd -c SHA512` (skipped with a log message when `ROOT_PASS` is unset) |
-| 9 | Create regular user | `useradd` with primary group, groups and comment |
+| 9 | Create regular user | `useradd` with primary group (`users`, or `<USER_LOGIN>` when `CREATE_USER_GROUP="yes"`), groups and comment |
 | 10 | Set user password | Via `chpasswd -c SHA512` (skipped with a log message when `USER_PASS` is unset) |
 | 11 | Configure sudo | Always `/etc/sudoers.d/wheel` (`%wheel ALL=(ALL) SETENV: ALL`) |
 | 12 | Configure network | DHCP or static setup |

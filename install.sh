@@ -546,6 +546,10 @@ stage_chroot() {
     CHROOT_USER_GROUPS="${USER_GROUPS:-wheel}"
     # Create a regular user only when explicitly opted in AND a login name is set.
     CHROOT_CREATE_USER="${CREATE_USER:-no}"
+    # Per-user primary group (group named after USER_LOGIN) — opt-in; 'users'
+    # stays a supplementary group when enabled.
+    # shellcheck disable=SC2034
+    CHROOT_CREATE_USER_GROUP="${CREATE_USER_GROUP:-no}"
     CHROOT_USER_SHELL="${USER_SHELL:-/bin/bash}"
     # shellcheck disable=SC2034
     CHROOT_USER_PASSWORD="${USER_PASS:-}"

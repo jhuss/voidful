@@ -31,7 +31,7 @@ set -euo pipefail
 # Expected globals (set by install.sh before sourcing this module):
 #   CHROOT_TARGET_DIR, CHROOT_HOSTNAME, CHROOT_LOCALE, CHROOT_KEYMAP,
 #   CHROOT_TIMEZONE (optional),
-#   CHROOT_ROOT_PASSWORD, CHROOT_USERNAME, CHROOT_USER_PASSWORD,
+#   CHROOT_ROOT_PASSWORD, CHROOT_USERNAME, CHROOT_CREATE_USER_GROUP, CHROOT_USER_PASSWORD,
 #   CHROOT_ENABLED_SERVICES, CHROOT_NETWORK_MODE, CHROOT_NETWORK_DEVICE,
 #   CHROOT_NETWORK_IP, CHROOT_NETWORK_GATEWAY, CHROOT_BOOT_MODE,
 #   CHROOT_BOOTLOADER
@@ -704,15 +704,42 @@ _create_user() {
         # Build groups list (default: wheel)
         local groups="${CHROOT_USER_GROUPS:-wheel}"
 
+        # CREATE_USER_GROUP="yes": create a group named after the user and make
+        # it the primary group. 'users' then joins the supplementary groups so
+        # the user keeps its membership (docs/configuration.md rule 21).
+        local primary_group="users"
+        if [[ "${CHROOT_CREATE_USER_GROUP:-no}" == "yes" ]]; then
+            primary_group="${CHROOT_USERNAME}"
+
+            # Idempotent (reinstall mode): create only when the group is absent.
+            if ! chroot "${CHROOT_TARGET_DIR}" grep -q "^${primary_group}:" /etc/group; then
+                chroot "${CHROOT_TARGET_DIR}" groupadd "${primary_group}" || \
+                    log_warn "Step 7: Failed to create group '${primary_group}'"
+            fi
+
+            # Keep 'users' as a supplementary group unless it is already
+            # listed or is the primary group itself (USER_LOGIN="users").
+            local -a group_list
+            IFS=',' read -r -a group_list <<< "${groups}"
+            local grp has_users="no"
+            for grp in "${group_list[@]}"; do
+                [[ "${grp}" == "users" ]] && has_users="yes"
+            done
+            if [[ "${has_users}" == "no" && "${primary_group}" != "users" ]]; then
+                group_list+=("users")
+            fi
+            groups="$(IFS=','; echo "${group_list[*]}")"
+        fi
+
         # Build useradd command as an array to preserve quoted arguments.
         # Mirrors void-installer's set_useraccount():
-        #   useradd -m -G <groups> -c <fullname> <login>
-        local -a useradd_arr=(useradd -m -g users -G "${groups}" -s "${CHROOT_USER_SHELL:-/bin/bash}" "${CHROOT_USERNAME}")
+        #   useradd -m -g <primary> -G <groups> -c <fullname> <login>
+        local -a useradd_arr=(useradd -m -g "${primary_group}" -G "${groups}" -s "${CHROOT_USER_SHELL:-/bin/bash}" "${CHROOT_USERNAME}")
         useradd_arr+=(-c "${CHROOT_USER_FULLNAME}")
 
         chroot "${CHROOT_TARGET_DIR}" "${useradd_arr[@]}" 2>&1 || true
-        # Primary group is 'users' (set by -g users in useradd),
-        # so only set owner, not group.
+        # chown "user:" resolves to the user's PRIMARY group (users, or the
+        # per-user group when CREATE_USER_GROUP="yes"), so only set owner.
         chroot "${CHROOT_TARGET_DIR}" chown -R "${CHROOT_USERNAME}:" "/home/${CHROOT_USERNAME}" || true
     else
         log_info "Step 7: Skipping user creation (CREATE_USER != 'yes' or no USER_LOGIN)"

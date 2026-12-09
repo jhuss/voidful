@@ -155,7 +155,7 @@ Configuration files are shell-sourceable and use a function-based approach for p
 Beyond the core partition definitions, the installer supports optional configuration:
 
 - **System configuration**: `TIMEZONE` (zone name under `/usr/share/zoneinfo`), `ISSUE_MESSAGE` (custom `/etc/issue`), `TEXTCONSOLE` (text-mode GRUB boot menu)
-- **User account**: `ROOT_PASS`, `CREATE_USER`, `USER_LOGIN`, `USERNAME`, `USER_PASS`, `USER_SHELL`, `USER_GROUPS` (passwords may come from `ROOT_PASS`/`USER_PASS` env vars)
+- **User account**: `ROOT_PASS`, `CREATE_USER`, `CREATE_USER_GROUP`, `USER_LOGIN`, `USERNAME`, `USER_PASS`, `USER_SHELL`, `USER_GROUPS` (passwords may come from `ROOT_PASS`/`USER_PASS` env vars)
 - **Network configuration**: `NETWORK_DEVICE`, `NETWORK_MODE`, `NETWORK_IP`, `NETWORK_GATEWAY`, `DNS_SERVERS` — wired (DHCP/static) and wireless (wpa_supplicant)
 - **Service management**: `ENABLED_SERVICES` — comma-separated list of runit services to enable
 - **LUKS credentials**: `LUKS_PASSPHRASE` (plaintext passphrase) and/or `LUKS_KEYFILE` (file path on live ISO) — at least one required when any partition has `--luks "yes"`. The passphrase unlocks at boot (the console prompts in all LUKS modes — the keyfile is not in the initramfs); the keyfile is written to a second key slot and copied to `/etc/cryptsetup-keys/` for the runtime post-boot mount (see `docs/luks.md`)
