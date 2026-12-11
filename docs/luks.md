@@ -196,6 +196,8 @@ Opening a container is **reversible device-mapper state only — no disk writes*
 - `open_luks_partitions` skips the `cryptsetup open` **only when `REUSE_MODE=true` and the mapper is already active** (i.e. opened at mapping). Fresh installs keep the hard fail on a pre-existing mapper — an active `luks-<name>` there masks a different partition;
 - the post-open mapper-existence check (`[[ -e /dev/mapper/luks-<name> ]]`) still runs in both modes.
 
+**Foreign-disk containers (cross-disk REUSE).** A `REUSE` row on a disk other than `TARGET_DISK` (`--disk <path>`, checks 17–18 in `docs/configuration.md`) follows the same contract: the container is resolved by its `crypto_LUKS` UUID within that disk's partitions, opened with the same credentials, and the inner fs is verified. The mapper name is derived from the mount point (`luks-<name>`), so crypttab/fstab entries reference it exactly as for a same-disk container (example: `configs/machine-reuse.conf`, `/home` on a second disk).
+
 ## crypttab Configuration
 
 LUKS partitions require a `/etc/crypttab` entry for initramfs decryption. The UUID must be sourced from the **raw block device** (not `/dev/mapper/`). `_setup_crypttab()` selects the keyfile column per credential mode:

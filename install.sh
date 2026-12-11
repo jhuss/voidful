@@ -727,9 +727,10 @@ stage_end_action() {
 # partition arrays. The SWAP_TYPE/SWAP_SIZE guard stays at the call sites.
 # Used by main() (before stage_partition) and by run_test_mode()'s reuse
 # branch, which exits before main() runs it — one implementation so the
-# five appends cannot drift. The swap is never REUSE: PART_REUSE/PART_UUIDS
-# stay one entry shorter and consumers resolve the appended swap to
-# non-REUSE via their :-no / (empty) defaults (documented mechanism).
+# five appends cannot drift. The swap is never REUSE and never cross-disk:
+# PART_REUSE/PART_UUIDS/PART_DISKS stay one entry shorter and consumers
+# resolve the appended swap to non-REUSE on the target disk via their
+# :-no / (empty) defaults (documented mechanism).
 #
 # Args: none (reads SWAP_SIZE)
 _append_swap_partition() {
@@ -802,6 +803,21 @@ run_test_mode() {
         # so the mapping's strict count includes the code-appended swap.
         if [[ "${SWAP_TYPE:-}" == "partition" && -n "${SWAP_SIZE:-}" ]]; then
             _append_swap_partition
+        fi
+        # REUSE+LUKS verification opens the pre-existing containers via
+        # device-mapper (cryptsetup status/open, then blkid on the mapper
+        # node) — root is required, same as the production run. Non-LUKS
+        # reuse plans stay runnable unprivileged (lsblk/blkid only).
+        local has_reuse_luks=false ri
+        for ((ri = 0; ri < ${#PART_MOUNTS[@]}; ri++)); do
+            if [[ "${PART_REUSE[ri]:-no}" == "yes" && "${PART_LUKS[ri]:-no}" == "yes" ]]; then
+                has_reuse_luks=true
+                break
+            fi
+        done
+        if [[ "${has_reuse_luks}" == "true" && $(id -u) -ne 0 ]]; then
+            log_error "REUSE+LUKS identity verification opens containers via device-mapper (cryptsetup) — re-run as root (sudo)"
+            exit 3
         fi
         log_info "Partition mapping plan (reuse mode; no writes, REUSE+LUKS containers opened for inner-fs verification):"
         if ! map_partitions_for_reuse "${TARGET_DISK}" report; then

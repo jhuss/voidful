@@ -173,6 +173,7 @@ Each call to `define_partition()` appends values to these arrays:
 | `PART_LUKS` | LUKS flag | `no`, `yes` |
 | `PART_REUSE` | Reuse Mode flag | `no` (default), `yes` |
 | `PART_UUIDS` | Identity token for REUSE partitions (the `--uuid` value) | `` (default empty) |
+| `PART_DISKS` | Disk device per partition (cross-disk REUSE, the `--disk` value) | `` (default empty = `TARGET_DISK`) |
 
 The `PART_DEVICES` array is populated later by `lib/partitioning.sh`, after `sfdisk` is applied (normal mode) or by `map_partitions_for_reuse` (reuse mode) (e.g., `/dev/sda1`, `/dev/sda2`).
 
@@ -204,8 +205,9 @@ In Reuse Mode (`REUSE_MODE=true`, derived by `validate_config` when any partitio
 
 `map_partitions_for_reuse()` (`lib/partitioning.sh`) maps the configured partitions — including the code-appended `/swap` when `SWAP_TYPE="partition"` — positionally onto the on-disk partitions, enumerated ascending by partition number via `lsblk`. The on-disk device names are authoritative for `PART_DEVICES` (not the computed prefix). Before any write it verifies identity:
 
-- **Count**: the on-disk partition count must equal the configured count exactly (the code-appended swap included). A mismatch aborts with both listings printed ("On-disk partitions (name | fs | serial)" / "Config partitions (mount | fs | luks | reuse | uuid)").
+- **Count**: the on-disk partition count must equal the **target-disk** configured-row count exactly (the code-appended swap included; foreign `--disk` rows excluded). A mismatch aborts with both listings printed ("On-disk partitions (name | fs | serial)" / "Config partitions (mount | fs | luks | reuse | uuid | disk)").
 - **REUSE partitions**: the on-disk fs type must equal the configured `--fs`, and the `--uuid` token must equal the on-disk UUID/serial — compared case-insensitively with dashes stripped, uniform across filesystem types (ext4/xfs/btrfs fs UUID, `crypto_LUKS` container UUID, vfat volume serial). For REUSE+LUKS the on-disk fs must be `crypto_LUKS`: the pre-existing container is opened with the provided credentials (a mapper already active from a prior run is skipped, so re-runs are idempotent), the inner filesystem is checked via `blkid` on the mapper, and the container UUID is the serial checked above.
+- **Cross-disk REUSE rows** (`--disk` pointing at a foreign disk): resolved by the normalized `--uuid` token within that disk's partitions (each unique foreign disk is enumerated once, ascending by partition number). Zero matches → hard error listing that disk's partitions; more than one match → hard error. The resolved row is then verified exactly like a same-disk REUSE partition (fs / LUKS open / inner fs / serial), and its real device lands in `PART_DEVICES` (consumed by chroot tasks for crypttab/fstab/initramfs).
 - **Non-REUSE partitions**: mapped by position only; cleared in place and reformatted (below).
 
 A count mismatch or any identity mismatch is a hard error that aborts **before any disk write** (default `fail` mode). Opening a REUSE+LUKS container is the one reversible exception — a device-mapper state change, not a disk write (see `docs/luks.md`, "REUSE: Pre-existing LUKS Container").

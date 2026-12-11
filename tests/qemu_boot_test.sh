@@ -44,6 +44,11 @@ CONSOLE_PORT="${CONSOLE_PORT:-12750}"
 CONSOLE_TRANSCRIPT="/tmp/voidful-console-${VM_NAME}.log"
 BOOT_VERIFY_FAILED=0
 DISK_FILE="${PROJECT_DIR}/.voidful-test-disk.qcow2"
+# Cross-disk reuse case (ticket 10): optional second disk attached after the
+# primary (tests/qemu_reuse_test.sh sets it; the boot harness leaves it
+# empty). virtio order makes guest names deterministic (vda = primary,
+# vdb = extra).
+EXTRA_DISK_FILE=""
 DISK_SIZE="15G"
 MEMORY="4096"
 VCPUS="4"
@@ -389,12 +394,20 @@ create_vm() {
     fi
 
 
+    # Cross-disk reuse case (ticket 10): attach the optional second disk
+    # after the primary (virtio order: vda = primary, vdb = extra).
+    local -a disk_args=()
+    disk_args+=(--disk "path=${DISK_FILE},format=qcow2,bus=virtio")
+    if [[ -n "${EXTRA_DISK_FILE}" ]]; then
+        disk_args+=(--disk "path=${EXTRA_DISK_FILE},format=qcow2,bus=virtio")
+    fi
+    disk_args+=(--disk "path=${ISO},device=cdrom")
+
     virt_install_output=$(virt-install --connect "${VIRSH_URI}" \
         --name "${VM_NAME}" \
         --memory "${MEMORY}" \
         --vcpus "${VCPUS}" \
-        --disk "path=${DISK_FILE},format=qcow2,bus=virtio" \
-        --disk "path=${ISO},device=cdrom" \
+        "${disk_args[@]}" \
         --network "network=${NET_DOMAIN}" \
         --graphics "${DISPLAY_TYPE}" \
         --noautoconsole \
@@ -939,6 +952,14 @@ verify_boot() {
             "      <source file='${DISK_FILE}'/>" \
             "      <target dev='vda' bus='virtio'/>" \
             "    </disk>" \
+            "$( [[ -n "${EXTRA_DISK_FILE}" ]] \
+                && printf "%s\n" \
+                    "    <disk type='file' device='disk'>" \
+                    "      <driver name='qemu' type='qcow2'/>" \
+                    "      <source file='${EXTRA_DISK_FILE}'/>" \
+                    "      <target dev='vdb' bus='virtio'/>" \
+                    "    </disk>" \
+                || true )" \
             "    <controller type='pci' index='0' model='pci-root'/>" \
             "    <interface type='network'>" \
             "${mac_addr:+      <mac address='${mac_addr}'/>}" \

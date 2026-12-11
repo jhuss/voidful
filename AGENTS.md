@@ -111,7 +111,7 @@ Void Linux uses **runit** as its init system. **systemd is NOT available and MUS
     ├── vm.sh                  # Shared VM helpers (console wiring, guest IP detection, teardown)
     ├── vmconsole.sh          # Serial-over-TCP console driver for the e2e harness (sourced by qemu_boot_test.sh and qemu_reuse_test.sh)
     ├── qemu_boot_test.sh      # End-to-end QEMU/libvirt boot test harness
-    ├── qemu_reuse_test.sh    # Reuse Mode E2E harness (cached base + overlay cases, marker oracle)
+    ├── qemu_reuse_test.sh    # Reuse Mode E2E harness (cached base + overlay cases, marker oracle, cross-disk cases)
     ├── qemu_suspend_hibernate_test.sh # S3/S4 (suspend/hibernate) E2E test on the installed VM
     └── verify_installed_system.sh # Post-install system verification checklist
 ```
@@ -148,7 +148,7 @@ Installers MUST show step progress and sub-step feedback during long operations.
 
 ## Configuration Pattern
 
-Configuration files are shell-sourceable and use a function-based approach for partition definitions. Each partition is defined via `define_partition` with explicit named parameters (`--mount`, `--size`, `--fs`, `--luks`, `--subvol`, `--reuse`, `--uuid`). When `--luks "yes"`, credentials are read from environment variables: `LUKS_PASSPHRASE` and/or `LUKS_KEYFILE` (at least one required; both can be set — the passphrase unlocks at boot, the keyfile is used for the runtime post-boot mount). See `docs/configuration.md` for the full specification, validation rules, and `define_partition` implementation details.
+Configuration files are shell-sourceable and use a function-based approach for partition definitions. Each partition is defined via `define_partition` with explicit named parameters (`--mount`, `--size`, `--fs`, `--luks`, `--subvol`, `--reuse`, `--uuid`, `--disk`). When `--luks "yes"`, credentials are read from environment variables: `LUKS_PASSPHRASE` and/or `LUKS_KEYFILE` (at least one required; both can be set — the passphrase unlocks at boot, the keyfile is used for the runtime post-boot mount). A REUSE row may declare `--disk <path>` to live on a disk other than `TARGET_DISK` (resolved by `--uuid`, checks 17–18 — cross-disk reuse). See `docs/configuration.md` for the full specification, validation rules, and `define_partition` implementation details.
 
 ## Optional Configuration
 
@@ -180,7 +180,7 @@ The installer executes the following stages sequentially. Each step delegates to
 
 ## Testing: QEMU Boot Harness (`tests/qemu_boot_test.sh`)
 
-The only way to validate end-to-end behavior is a full VM boot + install in QEMU via libvirt. Do **not** hand-edit disks or run raw `virsh` teardown commands against the test VM — see the safety rules below. The S3/S4 (suspend/hibernate) E2E test on the installed VM is `tests/qemu_suspend_hibernate_test.sh` (shared VM helpers in `tests/vm.sh`; spec in `docs/e2e_boot_test.md` section 4) — it never touches the ISO or the VM's root disk (the VM CONFIG stage may power the domain off and redefine its XML with the working-VM blocks; a configuration change, not a VM recreation). The Reuse Mode E2E harness is `tests/qemu_reuse_test.sh` (spec in `docs/e2e_boot_test.md` section 5): it reuses a cached clean-install base disk (kept across runs) and runs each case on a throwaway overlay, asserting the `/data` marker as the reuse oracle — it never touches the ISO either.
+The only way to validate end-to-end behavior is a full VM boot + install in QEMU via libvirt. Do **not** hand-edit disks or run raw `virsh` teardown commands against the test VM — see the safety rules below. The S3/S4 (suspend/hibernate) E2E test on the installed VM is `tests/qemu_suspend_hibernate_test.sh` (shared VM helpers in `tests/vm.sh`; spec in `docs/e2e_boot_test.md` section 4) — it never touches the ISO or the VM's root disk (the VM CONFIG stage may power the domain off and redefine its XML with the working-VM blocks; a configuration change, not a VM recreation). The Reuse Mode E2E harness is `tests/qemu_reuse_test.sh` (spec in `docs/e2e_boot_test.md` section 5): it reuses a cached clean-install base disk (kept across runs) and runs each case on a throwaway overlay, asserting the `/data` marker as the reuse oracle (cross-disk cases, ticket 10, additionally assert a marker on the second disk) — it never touches the ISO either.
 
 ### When to use it
 

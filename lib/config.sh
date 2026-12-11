@@ -23,6 +23,7 @@ if [[ ! -v PART_MOUNTS ]]; then
     declare -g -a PART_SUBVOLS=()  # Btrfs subvolume name (e.g., @, @home), empty if not btrfs
     declare -g -a PART_REUSE=()   # "yes"/"no" per partition — Reuse Mode flag
     declare -g -a PART_UUIDS=()   # identity token per partition (empty if not REUSE)
+    declare -g -a PART_DISKS=()   # disk device per partition (empty = TARGET_DISK) — cross-disk REUSE
 fi
 
 # REUSE_MODE is derived in validate_config() (check 13): "true" when any
@@ -49,6 +50,10 @@ fi
 #   --uuid <token>   Identity token of the partition to reuse (required when
 #                    --reuse "yes"): a 32-hex serial, a 36-char dashed UUID,
 #                    or a 4-4-hex volume serial
+#   --disk <path>    Disk the partition lives on (default: TARGET_DISK). Only
+#                    valid with --reuse "yes": a foreign-disk partition is
+#                    resolved by its --uuid identity token inside that disk's
+#                    partition list, not by position (cross-disk REUSE)
 #
 # Usage in config files:
 #   define_partition --mount "/" --size "" --fs "ext4" --luks "no"
@@ -56,6 +61,7 @@ fi
 #   define_partition --mount "/" --size "" --fs "btrfs" --luks "yes" --subvol "@"
 #   define_partition --mount "/home" --size "" --fs "btrfs" --luks "yes" --subvol "@home"
 #   define_partition --mount "/home" --size "" --fs "ext4" --luks "no" --reuse "yes" --uuid "123e4567-e89b-12d3-a456-426614174000"
+#   define_partition --mount "/home" --size "" --fs "btrfs" --luks "yes" --subvol "@home" --reuse "yes" --uuid "123e4567-e89b-12d3-a456-426614174000" --disk "/dev/nvme0n1"
 
 define_partition() {
     local mount_point=""
@@ -65,6 +71,7 @@ define_partition() {
     local subvol=""
     local reuse="no"
     local uuid=""
+    local disk=""
     local key
 
     while [ $# -gt 0 ]; do
@@ -126,6 +133,14 @@ define_partition() {
                 uuid="${2}"
                 shift 2
                 ;;
+            --disk)
+                if [ $# -lt 2 ]; then
+                    log_error "define_partition: --disk requires a value"
+                    return 1
+                fi
+                disk="${2}"
+                shift 2
+                ;;
             *)
                 log_error "define_partition: unknown parameter '${key}'"
                 return 1
@@ -166,6 +181,7 @@ define_partition() {
     PART_SUBVOLS+=("${subvol}")
     PART_REUSE+=("${reuse}")
     PART_UUIDS+=("${uuid}")
+    PART_DISKS+=("${disk}")
 }
 
 # _check_array_length <array-name> <array-length>
@@ -234,6 +250,10 @@ _any_partition_reuse() {
 #   16. --uuid token format (32-hex serial, 36-char dashed UUID, or 4-4-hex
 #       volume serial); the token value is NOT checked against the disk
 #       here — only at mapping time, after the unmount gate
+#   17. --disk is only valid with --reuse "yes" (a foreign-disk partition is
+#       resolved by identity token, which only REUSE verifies)
+#   18. --disk must be an absolute device path (e.g. /dev/nvme0n1); existence
+#       is checked at mapping time (validate_disk)
 #
 # Returns:
 #   0 on valid configuration
@@ -249,6 +269,7 @@ validate_config() {
     local luks
     local reuse
     local uuid
+    local disk
     local has_luks_partition="no"
     local has_root_partition="no"
     local has_efi_partition="no"
@@ -277,6 +298,10 @@ validate_config() {
     fi
 
     if ! _check_array_length "PART_UUIDS" "${#PART_UUIDS[@]}"; then
+        ((error_count++))
+    fi
+
+    if ! _check_array_length "PART_DISKS" "${#PART_DISKS[@]}"; then
         ((error_count++))
     fi
 
@@ -314,6 +339,7 @@ validate_config() {
         luks="${PART_LUKS[i]}"
         reuse="${PART_REUSE[i]}"
         uuid="${PART_UUIDS[i]}"
+        disk="${PART_DISKS[i]}"
 
         # Check 2: Filesystem type validity
         case "${fs_type}" in
@@ -380,6 +406,20 @@ validate_config() {
                 log_error "Partition ${i} (mount: ${mount_point}): invalid --uuid token '${uuid}' — must be a 32-hex serial, a 36-char dashed UUID, or a 4-4-hex volume serial"
                 ((error_count++))
             fi
+        fi
+
+        # Check 17: --disk is only valid with --reuse "yes" — a foreign-disk
+        # partition is resolved by identity token, which only REUSE verifies
+        if [ -n "${disk}" ] && [ "${reuse}" != "yes" ]; then
+            log_error "Partition ${i} (mount: ${mount_point}): --disk is only valid with --reuse 'yes'"
+            ((error_count++))
+        fi
+
+        # Check 18: --disk must be an absolute device path (e.g. /dev/nvme0n1);
+        # existence is checked at mapping time (validate_disk)
+        if [ -n "${disk}" ] && [[ "${disk}" != /dev/* ]]; then
+            log_error "Partition ${i} (mount: ${mount_point}): --disk must be an absolute device path (e.g. /dev/nvme0n1), got '${disk}'"
+            ((error_count++))
         fi
 
         # Check 5: Track if any partition needs LUKS credentials

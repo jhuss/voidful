@@ -36,7 +36,9 @@ set -euo pipefail
 #   CHROOT_NETWORK_IP, CHROOT_NETWORK_GATEWAY, CHROOT_BOOT_MODE,
 #   CHROOT_BOOTLOADER
 #   PARTITION_PREFIX, TARGET_DISK, PART_MOUNTS[], PART_FS[], PART_LUKS[],
-#   PART_SUBVOLS[], SWAP_UUID,
+#   PART_SUBVOLS[], PART_DEVICES[] (resolved device per partition — the
+#   authoritative device path for both same-disk and foreign-disk rows),
+#   SWAP_UUID,
 #   LUKS_PASSPHRASE (optional — LUKS passphrase; shared keyfile for single-prompt boot),
 #   LUKS_KEYFILE (optional — path to keyfile on live ISO)
 #
@@ -116,8 +118,6 @@ _copy_luks_keyfile() {
 _luks_root_uuid() {
     local num_partitions="${#PART_MOUNTS[@]}"
     local i mount_point luks
-    local disk_base="${TARGET_DISK%/}"
-    local part_prefix="${PARTITION_PREFIX:-}"
 
     for ((i = 0; i < num_partitions; i++)); do
         mount_point="${PART_MOUNTS[$i]}"
@@ -125,7 +125,7 @@ _luks_root_uuid() {
         [[ "${luks}" != "yes" ]] && continue
         [[ "${mount_point}" != "/" ]] && continue
 
-        local device="${disk_base}${part_prefix}$((i + 1))"
+        local device="${PART_DEVICES[$i]:-}"
         blkid -s UUID -o value "${device}" 2>/dev/null || echo ""
         return
     done
@@ -277,8 +277,6 @@ EOF
 
     # Collect non-root LUKS devices (uuid + name) for the unlock script
     local num_partitions="${#PART_MOUNTS[@]}"
-    local disk_base="${TARGET_DISK%/}"
-    local part_prefix="${PARTITION_PREFIX:-}"
     local pairs="" names=""
     local i mount_point luks_name luks_uuid
 
@@ -287,7 +285,7 @@ EOF
         mount_point="${PART_MOUNTS[$i]}"
         [[ "${mount_point}" == "/" ]] && continue
         luks_name="luks-$(_luks_name_from_mount "${mount_point}")"
-        luks_uuid=$(blkid -s UUID -o value "${disk_base}${part_prefix}$((i + 1))" 2>/dev/null || echo "")
+        luks_uuid=$(blkid -s UUID -o value "${PART_DEVICES[$i]:-}" 2>/dev/null || echo "")
         if [[ -n "${luks_uuid}" ]]; then
             pairs+="\"${luks_uuid} ${luks_name}\" "
             names+="${luks_name}"$'\n'
@@ -864,8 +862,6 @@ _setup_crypttab() {
 
     local num_partitions="${#PART_MOUNTS[@]}"
     local i mount_point luks device uuid luks_name keyfile_entry
-    local disk_base="${TARGET_DISK%/}"
-    local part_prefix="${PARTITION_PREFIX:-}"
 
     # Determine keyfile path for crypttab (if configured)
     if _luks_single_prompt; then
@@ -894,8 +890,8 @@ _setup_crypttab() {
         luks="${PART_LUKS[$i]}"
         [[ "${luks}" != "yes" ]] && continue
 
-        # Construct device name from TARGET_DISK and partition index
-        device="${disk_base}${part_prefix}$((i + 1))"
+        # Resolved device for this partition (cross-disk aware — ticket 10)
+        device="${PART_DEVICES[$i]:-}"
         luks_name=$(_luks_name_from_mount "${mount_point}")
         uuid=$(blkid -s UUID -o value "${device}" 2>/dev/null || echo "")
 
@@ -990,8 +986,6 @@ _set_btrfs_default_subvol() {
 # ---------------------------------------------------------------------------
 _build_luks_cmdline() {
     local num_partitions="${#PART_MOUNTS[@]}"
-    local disk_base="${TARGET_DISK%/}"
-    local part_prefix="${PARTITION_PREFIX:-}"
     local single_prompt=0
     local luks_name luks_uuid i
     local luks_cmdline=""
@@ -1007,7 +1001,7 @@ _build_luks_cmdline() {
             continue
         fi
         luks_name=$(_luks_name_from_mount "${PART_MOUNTS[$i]}")
-        luks_uuid=$(blkid -s UUID -o value "${disk_base}${part_prefix}$((i + 1))" 2>/dev/null || echo "")
+        luks_uuid=$(blkid -s UUID -o value "${PART_DEVICES[$i]:-}" 2>/dev/null || echo "")
         if [[ -n "${luks_uuid}" ]]; then
             luks_cmdline+="rd.luks.uuid=${luks_uuid} rd.luks.name=${luks_uuid}=luks-${luks_name} "
         else
@@ -1462,11 +1456,8 @@ _generate_fstab() {
             continue
         fi
 
-        # Get UUID for the partition
-        local device_path="${TARGET_DISK:-/dev/sda}"
-        local prefix="${PARTITION_PREFIX:-}"
-        local part_num=$((i + 1))
-        local device="${device_path}${prefix}${part_num}"
+        # Get UUID for the partition (resolved device — cross-disk aware)
+        local device="${PART_DEVICES[$i]:-}"
 
         # If LUKS, use the mapper device
         if [[ "${luks}" == "yes" ]]; then

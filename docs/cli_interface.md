@@ -18,7 +18,7 @@ The installer accepts command-line arguments to override configuration values an
 | `--end-action ACTION` | Post-install action | `END_ACTION` (default: `none`) |
 | `--bootloader LOADER` | Bootloader to install (`grub` or `none`) | `BOOTLOADER` (default: `grub`) |
 | `--dry-run` | Validate config and exit without installing | N/A (no root required; runs before pre-flight) |
-| `--test-mode` | Generate full operational plan without performing operations (one reversible exception: `REUSE`+LUKS containers may be opened for identity verification — device-mapper state only, no disk writes; `docs/luks.md`) | N/A |
+| `--test-mode` | Generate full operational plan without performing operations (one reversible exception: `REUSE`+LUKS containers may be opened for identity verification — device-mapper state only, no disk writes; `docs/luks.md`. That step requires **root** — `cryptsetup`/mapper nodes; non-LUKS plans run unprivileged) | N/A |
 | `--reinstall` | Reinstall over existing installation (unmounts existing partitions, LUKS sub-device mounts, and LUKS mappers first, and swaps off the target's swap) | N/A |
 | `--verbose` | Enable debug-level logging | `LOG_LEVEL` (set to `debug`; default: `info`) |
 | `--help` | Show help message | N/A |

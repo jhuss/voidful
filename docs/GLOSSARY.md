@@ -352,3 +352,6 @@ A partition declared with `--reuse "yes"`: kept untouched (no `mkfs`, no wipe), 
 
 ### REUSE_MODE
 A global derived from the config: `true` when at least one partition is declared `--reuse "yes"`, `false` otherwise. The single branch flag for the partitioning/formatting paths.
+
+### Cross-Disk REUSE (`--disk`)
+A `REUSE` partition that lives on a disk other than `TARGET_DISK`: the row declares `--disk <absolute device path>` (checks 17–18: REUSE-only, absolute path) and is resolved by its `--uuid` token within that disk's partitions — exactly one match, or a hard error listing that disk's partitions — instead of positionally. The count check applies to `TARGET_DISK` rows only. The resolved device flows into `PART_DEVICES` and from there into crypttab/fstab/initramfs, so the installed system boots the foreign container like any other (example: `configs/machine-reuse.conf`, `/home` on a second disk).

@@ -80,6 +80,7 @@ define_partition \
 | `--subvol` | No | `""` (none) | Btrfs subvolume name (e.g., `@`, `@home`) — only meaningful with `--fs "btrfs"` |
 | `--reuse` | No | `"no"` | `yes` or `no` — reuse the existing partition at this mount point (forbidden on `/`) |
 | `--uuid` | Conditional | `""` (none) | Identity token of the partition to reuse (required when `--reuse "yes"`): a 32-hex serial, a 36-char dashed UUID, or a 4-4-hex volume serial |
+| `--disk` | No | `""` (= `TARGET_DISK`) | Disk the partition lives on (REUSE rows only, checks 17–18): an absolute device path. A foreign-disk row is resolved by its `--uuid` within that disk's partitions, not positionally (cross-disk reuse) |
 
 ### Sourcing Order
 
@@ -102,15 +103,19 @@ When `REUSE_MODE` is `true`, the partitioning stage switches from re-layout to *
 
 **Identity verification before any write.** For every REUSE partition, `map_partitions_for_reuse` (lib/partitioning.sh) verifies the on-disk filesystem type against `--fs` and the `--uuid` token against the on-disk identity — the 32-hex partition serial (`lsblk`) for plain filesystems, the LUKS container UUID for `crypto_LUKS` partitions (opening the container with the provided credentials to check it), and the 4-4-hex volume serial for vfat. A mismatch, a wrong LUKS passphrase, or a partition-count mismatch is a hard error that aborts the install before any disk write. This token check is the disambiguator: a same-fs-type positional swap (e.g. two ext4 data partitions) would otherwise be preserved silently, and an unattended installer must abort loudly on a mismatched layout instead of continuing. The cost is one `lsblk` run and pasting the token into the config; in exchange the dry run stays disk-free (check 16 — the token is format-checked at validation, its value only at mapping time).
 
+**Cross-disk REUSE.** A REUSE row may declare `--disk <path>` pointing at a disk other than `TARGET_DISK` (checks 17–18: REUSE-only, absolute device path). Such a row is resolved by its `--uuid` token within that disk's partitions — exactly one match, or a hard error listing that disk's partitions — and then verified exactly like a same-disk REUSE partition (fs / LUKS open / inner fs / serial). The count check applies to `TARGET_DISK` rows only; foreign rows are listed in the mismatch output with their disk. See `configs/machine-reuse.conf` (the real machine: `/home` on a second disk) and `configs/reuse-crossdisk.conf` (E2E case).
+
 **Boot-mode reconciliation is skipped in reuse mode.** The configured list must match the on-disk layout exactly, including firmware-incompatible partitions: a base built for UEFI and reused on BIOS hardware must still list the ESP (it is mapped but unused at boot).
 
-`validate_config` checks 12–16 govern `--reuse` / `--uuid` / `REUSE_MODE`:
+`validate_config` checks 12–18 govern `--reuse` / `--uuid` / `--disk` / `REUSE_MODE`:
 
 - **Check 12**: `--reuse "yes"` is forbidden on `/` — the clone is a `tar` merge, so a reused `/` would silently preserve stale files.
 - **Check 13**: `REUSE_MODE` is derived when any partition declares `--reuse "yes"` (it then skips size checks 3–4 — sizes are accepted but ignored, since the on-disk layout is authoritative).
 - **Check 14**: every REUSE partition must carry `--uuid` (the identity token; without it a same-fs-type positional swap would be preserved silently).
 - **Check 15**: `--uuid` is only valid together with `--reuse "yes"`.
 - **Check 16**: the `--uuid` token format — 32-hex partition serial, 36-char dashed UUID, or 4-4-hex volume serial. Format-only; the value is verified against the on-disk identity at mapping time (after the pre-install unmount).
+- **Check 17**: `--disk` is only valid together with `--reuse "yes"` — a foreign-disk partition is always a REUSE partition (its data lives on that disk).
+- **Check 18**: `--disk` must be an absolute device path (e.g. `/dev/nvme0n1`); existence is verified at mapping time, keeping the dry run disk-free.
 
 The LUKS rules also apply to REUSE+LUKS partitions: check 5 (at least one of `LUKS_PASSPHRASE` / `LUKS_KEYFILE` must be set — the pre-existing container is opened with the provided credentials at mapping time) and check 8 (LUKS requires an unencrypted `/boot`, plus `/boot/efi` on UEFI).
 
@@ -123,7 +128,15 @@ define_partition --mount "/data" --size "+8G" --fs "ext4" \
     --luks "yes" --reuse "yes" --uuid "9f4a2b1e-8c3d-4e5f-a6b7-2d3e4f5a6b7c"
 ```
 
-The `__VOIDFUL_DATA_UUID__` / `__VOIDFUL_ESP_VSN__` tokens in `configs/reuse-*.conf` are test-harness placeholders (`tests/qemu_reuse_test.sh` replaces them with the base disk's real values) — they are not an installer feature.
+Example — a `/home` on a **second disk**, reused by its LUKS container UUID (see `configs/machine-reuse.conf`):
+
+```bash
+define_partition --mount "/home" --size "" --fs "btrfs" \
+    --luks "yes" --subvol "@home" --reuse "yes" \
+    --uuid "123e4567-e89b-12d3-a456-426614174000" --disk "/dev/nvme0n1"
+```
+
+The `__VOIDFUL_DATA_UUID__` / `__VOIDFUL_ESP_VSN__` / `__VOIDFUL_EXTRA_DISK__` / `__VOIDFUL_EXTRA_UUID__` tokens in `configs/reuse-*.conf` are test-harness placeholders (`tests/qemu_reuse_test.sh` replaces them with the base disk's real values — the extra-disk pair resolves the cached extra VM disk) — they are not an installer feature.
 
 > **Documented example.** `configs/example-reuse.conf` is the canonical plain (non-LUKS) reuse configuration: paste the data partition's real `lsblk` token into its `--uuid` and run. The `configs/reuse-*.conf` files are the end-to-end harness cases (`tests/qemu_reuse_test.sh`) — the same layouts with the sentinel placeholders above.
 

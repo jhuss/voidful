@@ -374,6 +374,52 @@ check_nogrep "e2e_negative_reuse_on_root/rc" "E2E rc=0" "${out}"
 check_grep "e2e_negative_reuse_on_root/msg" "forbidden on the root partition" "${out}"
 
 # ---------------------------------------------------------------------------
+# Round 3: cross-disk REUSE (--disk; checks 17-18, ticket 10)
+# ---------------------------------------------------------------------------
+
+# Positive: a REUSE row on a foreign disk (--disk + --uuid + LUKS). The seam
+# only validates — no disk access — so the foreign device need not exist.
+write_conf positive_cross_disk <<'CONF'
+export LUKS_PASSPHRASE="test-passphrase"
+BOOT_MODE="uefi"
+define_partition --mount "/boot/efi" --size "+100M" --fs "vfat" --luks "no"
+define_partition --mount "/boot" --size "+1G" --fs "ext4" --luks "no"
+define_partition --mount "/" --size "+20G" --fs "btrfs" --luks "yes" --subvol "@"
+define_partition --mount "/home" --size "" --fs "btrfs" --luks "yes" --subvol "@home" --reuse "yes" --uuid "123e4567-e89b-12d3-a456-426614174000" --disk "/dev/nvme0n1"
+CONF
+
+# Negative: --disk without --reuse (check 17).
+write_conf negative_disk_without_reuse <<'CONF'
+BOOT_MODE="uefi"
+define_partition --mount "/boot/efi" --size "+100M" --fs "vfat" --luks "no"
+define_partition --mount "/" --size "" --fs "ext4" --luks "no" --disk "/dev/nvme0n1"
+CONF
+
+# Negative: --disk that is not an absolute device path (check 18).
+write_conf negative_disk_relative <<'CONF'
+BOOT_MODE="uefi"
+define_partition --mount "/boot/efi" --size "+100M" --fs "vfat" --luks "no"
+define_partition --mount "/" --size "" --fs "ext4" --luks "no"
+define_partition --mount "/home" --size "" --fs "ext4" --luks "no" --reuse "yes" --uuid "1234567890abcdef1234567890abcdef" --disk "nvme0n1"
+CONF
+
+out="$(run_seam "${CASE_DIR}/positive_cross_disk.conf" "" || true)"
+check "positive_cross_disk/rc" "RESULT rc=0" "$(grep -oE 'RESULT rc=[0-9]+' <<<"${out}" || true)"
+check_grep "positive_cross_disk/mode" "reuse_mode=true" "${out}"
+check_nogrep "positive_cross_disk/no-error" "[ERROR]" "${out}"
+
+out="$(run_e2e "${CASE_DIR}/positive_cross_disk.conf")"
+check "e2e_positive_cross_disk/rc" "E2E rc=0" "$(grep -oE 'E2E rc=[0-9]+' <<<"${out}" || true)"
+
+out="$(run_seam "${CASE_DIR}/negative_disk_without_reuse.conf" "" || true)"
+check_grep "negative_disk_without_reuse/msg" "--disk is only valid with --reuse 'yes'" "${out}"
+check_nogrep "negative_disk_without_reuse/no-success" "RESULT rc=0" "${out}"
+
+out="$(run_seam "${CASE_DIR}/negative_disk_relative.conf" "" || true)"
+check_grep "negative_disk_relative/msg" "must be an absolute device path" "${out}"
+check_nogrep "negative_disk_relative/no-success" "RESULT rc=0" "${out}"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 if [ "${FAIL_COUNT}" -eq 0 ]; then

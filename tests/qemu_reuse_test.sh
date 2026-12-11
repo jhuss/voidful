@@ -81,6 +81,21 @@ REUSE_UUID_SENTINEL="__VOIDFUL_DATA_UUID__"
 # run time with the base's ESP volume serial (4-4-hex, stable across overlays;
 # a fresh (non-REUSE) ESP gets a new random VSN from mkfs.vfat).
 REUSE_ESP_VSN_SENTINEL="__VOIDFUL_ESP_VSN__"
+# Cross-disk case (ticket 10): the case config declares the extra disk's
+# rows with sentinels (--disk __VOIDFUL_EXTRA_DISK__ and the /home row's
+# --uuid __VOIDFUL_EXTRA_UUID__); ensure_base resolves them from the cached
+# base's sidecar (prepare_extra_disk captures the extra disk's device name +
+# crypto_LUKS container UUID during the base build). CROSS_DISK_CASE is
+# derived from the case config in validate_reuse.
+EXTRA_DISK_SENTINEL="__VOIDFUL_EXTRA_DISK__"
+EXTRA_UUID_SENTINEL="__VOIDFUL_EXTRA_UUID__"
+CROSS_DISK_CASE="false"
+EXTRA_DISK_FILE=""        # the extra disk image attached as the 2nd disk
+EXTRA_IMAGE=""            # cached extra-disk image (keyed by BASE_KEY)
+EXTRA_UUID=""             # resolved from the base sidecar (crypto_LUKS UUID)
+EXTRA_DISK_DEV=""         # resolved from the base sidecar (e.g. /dev/vdb)
+EXTRA_DISK_SIZE="10G"
+EXTRA_MARKER_PATH="/home/${MARKER_NAME}"  # the extra row mounts /home
 BASE_CONFIG_FILE=""
 CASE_CONFIG_FILE=""
 BASE_KEY=""
@@ -275,6 +290,11 @@ validate_reuse() {
     if [[ ! -f "${BASE_CONFIG_FILE}" ]]; then
         log_error "Base config not found: ${BASE_CONFIG_FILE}"
         exit 1
+    fi
+    # Cross-disk case (ticket 10): the case config declares the extra disk
+    # by sentinel -> resolved from the cached base sidecar.
+    if grep -qF -- "${EXTRA_DISK_SENTINEL}" "${CASE_CONFIG_FILE}"; then
+        CROSS_DISK_CASE="true"
     fi
     if [[ "${EXPECT_MARKER}" != "absent" && "${EXPECT_MARKER}" != "present" ]]; then
         log_error "Invalid --expect-marker: ${EXPECT_MARKER} (must be 'absent' or 'present')"
@@ -480,6 +500,19 @@ create_base() {
     # shellcheck disable=SC2034
     DISK_FILE="${BASE_IMAGE}"
 
+    # Cross-disk case (ticket 10): the cached base also carries the extra
+    # disk (a second qcow2 keyed by BASE_KEY, attached by create_vm after
+    # the primary). prepare_extra_disk partitions + LUKS-formats it in the
+    # guest after verify_boot and captures its UUID in the sidecar.
+    if [[ "${CROSS_DISK_CASE}" == "true" ]]; then
+        EXTRA_IMAGE="${PROJECT_DIR}/.voidful-extra-${BASE_KEY}.qcow2"
+        rm -f "${EXTRA_IMAGE}"
+        log_info "Creating extra disk: ${EXTRA_IMAGE} (${EXTRA_DISK_SIZE})"
+        qemu-img create -f qcow2 "${EXTRA_IMAGE}" "${EXTRA_DISK_SIZE}" >/dev/null
+        # shellcheck disable=SC2034  # read by create_vm in the shared harness
+        EXTRA_DISK_FILE="${EXTRA_IMAGE}"
+    fi
+
     # LUKS base (ticket 05): build with the base's own passphrase when
     # --base-luks-passphrase was given (a negative run's LUKS_PASSPHRASE is
     # intentionally the wrong one; it must not leak into the base build).
@@ -542,9 +575,82 @@ create_base() {
         fi
     fi
 
+    # Cross-disk case (ticket 10): prepare the extra disk in the guest
+    # (partition + LUKS + btrfs @home + marker) and capture its container
+    # UUID + device name in the sidecar. Runs while the installed system is
+    # up (verify_boot left it running; guest_sudo uses its credentials).
+    if [[ "${CROSS_DISK_CASE}" == "true" ]]; then
+        prepare_extra_disk || { log_error "Base build: extra-disk preparation failed"; return 1; }
+    fi
+
     # Power off; the base disk + sidecar are the cached base (kept for reuse).
     _poweroff_vm || log_warn "Base build: power off failed (VM left running)"
     log_success "Base build complete: ${BASE_IMAGE} (state: ${BASE_STATE})"
+}
+
+# ---------------------------------------------------------------------------
+# prepare_extra_disk()
+#
+# Cross-disk reuse case (ticket 10): prepares the second VM disk inside the
+# guest AFTER the base build's verify_boot (installed system up; guest_sudo
+# uses its credentials): one GPT partition, LUKS container (the run's
+# effective passphrase — for the non-LUKS reuse base that is the run's
+# LUKS_PASSPHRASE), btrfs with the @home subvolume + the marker file. Then
+# captures the container's UUID + the device name + the passphrase hash in
+# the base sidecar (extra_uuid / extra_disk / extra_pass_hash) — the case
+# config resolves its extra-disk rows by those values (--disk
+# __VOIDFUL_EXTRA_DISK__, --uuid __VOIDFUL_EXTRA_UUID__).
+#
+# The extra disk is the second disk in the guest: create_vm attaches the
+# primary first, then the extra (virtio -> vda, vdb).
+# ---------------------------------------------------------------------------
+prepare_extra_disk() {
+    local dev part rel sectors
+    dev=$(guest_sudo "lsblk -dn -o NAME,TYPE" \
+        | awk -v p="$(basename "${VM_DISK_PATH}")" '$2 == "disk" && $1 != p { print "/dev/" $1; exit }')
+    if [[ -z "${dev}" ]]; then
+        log_error "prepare_extra_disk: no second disk found in the guest"
+        return 1
+    fi
+    log_info "Extra disk (ticket 10): ${dev}"
+
+    # One GPT partition filling the disk: start at 2048 (1MiB), leave the
+    # last 33 sectors for the backup GPT header + partition entries.
+    sectors=$(guest_sudo "blockdev --getsz ${dev}")
+    guest_sudo "printf 'label: gpt\nstart=2048, size=$((sectors - 2048 - 33)), name=extra\n' | sfdisk --quiet ${dev} && partx -u ${dev}" \
+        || { log_error "prepare_extra_disk: sfdisk/partx failed on ${dev}"; return 1; }
+
+    # The partition device: the disk's first (only) child.
+    rel=$(guest_sudo "lsblk -ln -o NAME ${dev}" | sed -n 2p)
+    if [[ -z "${rel}" ]]; then
+        log_error "prepare_extra_disk: no partition created on ${dev}"
+        return 1
+    fi
+    part="/dev/${rel}"
+
+    # LUKS container (the run's effective passphrase) + btrfs @home + marker.
+    guest_sudo "printf '%s' '${LUKS_PASSPHRASE}' | cryptsetup luksFormat --batch-mode ${part}" \
+        || { log_error "prepare_extra_disk: luksFormat failed on ${part}"; return 1; }
+    guest_sudo "printf '%s' '${LUKS_PASSPHRASE}' | cryptsetup open --batch-mode ${part} luks-extra" \
+        || { log_error "prepare_extra_disk: cryptsetup open failed on ${part}"; return 1; }
+    guest_sudo "mkfs.btrfs -f /dev/mapper/luks-extra" \
+        || { log_error "prepare_extra_disk: mkfs.btrfs failed"; return 1; }
+    guest_sudo "mount /dev/mapper/luks-extra /mnt && btrfs subvolume create /mnt/@home && touch /mnt/@home/${MARKER_NAME} && umount /mnt" \
+        || { log_error "prepare_extra_disk: btrfs/marker setup failed"; return 1; }
+    guest_sudo "cryptsetup close luks-extra" \
+        || { log_error "prepare_extra_disk: cryptsetup close failed"; return 1; }
+
+    # Capture the container UUID + device name + passphrase hash (sidecar).
+    EXTRA_UUID=$(guest_sudo "blkid -o value -s UUID ${part}")
+    EXTRA_DISK_DEV="${dev}"
+    local extra_pass_hash
+    extra_pass_hash=$(printf '%s' "${LUKS_PASSPHRASE}" | sha256sum | awk '{print $1}')
+    {
+        printf 'extra_uuid=%s\n' "${EXTRA_UUID}"
+        printf 'extra_disk=%s\n' "${EXTRA_DISK_DEV}"
+        printf 'extra_pass_hash=%s\n' "${extra_pass_hash}"
+    } >> "${BASE_STATE}"
+    log_success "Extra disk prepared: ${EXTRA_DISK_DEV} (LUKS UUID ${EXTRA_UUID})"
 }
 
 # ---------------------------------------------------------------------------
@@ -562,10 +668,26 @@ ensure_base() {
     BASE_IMAGE="${PROJECT_DIR}/.voidful-base-${BASE_KEY}.qcow2"
     BASE_STATE="${PROJECT_DIR}/.voidful-base-${BASE_KEY}.state"
 
+    if [[ "${CROSS_DISK_CASE}" == "true" ]]; then
+        EXTRA_IMAGE="${PROJECT_DIR}/.voidful-extra-${BASE_KEY}.qcow2"
+    fi
+
     # A valid cached base = image present + sidecar present with a well-formed
-    # data UUID. A missing image OR missing/malformed sidecar triggers a rebuild.
+    # data UUID. A missing image OR missing/malformed sidecar triggers a
+    # rebuild. Cross-disk cases (ticket 10) additionally require the cached
+    # extra image + the sidecar's extra-disk entries (extra_uuid/extra_disk).
+    local xdisk_ok="true"
+    if [[ "${CROSS_DISK_CASE}" == "true" ]]; then
+        xdisk_ok="false"
+        if [[ -f "${EXTRA_IMAGE}" ]] \
+            && [[ -n "$(grep -E '^extra_uuid=[0-9a-fA-F-]{36}$' "${BASE_STATE}" 2>/dev/null || true)" ]] \
+            && [[ -n "$(grep -E '^extra_disk=/dev/[a-z0-9]+$' "${BASE_STATE}" 2>/dev/null || true)" ]]; then
+            xdisk_ok="true"
+        fi
+    fi
     if [[ "${REBUILD_BASE}" != "true" && -f "${BASE_IMAGE}" && -f "${BASE_STATE}" ]] \
-        && [[ -n "$(grep -E '^data_uuid=[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' "${BASE_STATE}" 2>/dev/null || true)" ]]; then
+        && [[ -n "$(grep -E '^data_uuid=[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' "${BASE_STATE}" 2>/dev/null || true)" ]] \
+        && [[ "${xdisk_ok}" == "true" ]]; then
         DATA_UUID="$(awk -F= '/^data_uuid=/{print $2}' "${BASE_STATE}")"
         # LUKS base (ticket 05): sidecar luks_hash must match the hash of the
         # effective base passphrase for a POSITIVE run. Negative runs
@@ -590,6 +712,16 @@ ensure_base() {
                 log_info "Cached LUKS base: passphrase hash matches"
             fi
         fi
+        if [[ "${CROSS_DISK_CASE}" == "true" ]]; then
+            EXTRA_UUID="$(awk -F= '/^extra_uuid=/{print $2}' "${BASE_STATE}" | tail -1)"
+            EXTRA_DISK_DEV="$(awk -F= '/^extra_disk=/{print $2}' "${BASE_STATE}" | tail -1)"
+            local extra_pass_hash
+            extra_pass_hash="$(awk -F= '/^extra_pass_hash=/{print $2}' "${BASE_STATE}" | tail -1)"
+            if [[ "${EXPECT_FAIL}" != "true" && -n "${extra_pass_hash}" ]] \
+                && [[ "${extra_pass_hash}" != "$(printf '%s' "${LUKS_PASSPHRASE}" | sha256sum | awk '{print $1}')" ]]; then
+                log_warn "Cached base ${BASE_KEY} was built with a different extra-disk passphrase; the case run may fail to open it"
+            fi
+        fi
         log_info "Reusing cached base: ${BASE_IMAGE} (data_uuid=${DATA_UUID})"
         return 0
     fi
@@ -604,17 +736,21 @@ ensure_base() {
 }
 
 # ---------------------------------------------------------------------------
-# Replace the --uuid (data UUID) and --uuid (ESP VSN) sentinels in a REUSE
-# case config with the base sidecar values (ticket 05/06); a case config
-# without either sentinel is used as-is.
+# Replace the --uuid (data UUID), --uuid (ESP VSN), --disk (extra disk) and
+# --uuid (extra disk) sentinels in a REUSE case config with the base sidecar
+# values (tickets 05/06/10); a case config without any sentinel is used
+# as-is.
 # ---------------------------------------------------------------------------
 inject_sentinels() {
     local case_config="${1}"
     local output="${2}"
     local has_uuid="false" has_vsn="false" esp_vsn=""
+    local has_xuuid="false" has_xdisk="false" extra_uuid="" extra_disk=""
 
     if grep -q -- "${REUSE_UUID_SENTINEL}" "${case_config}"; then has_uuid="true"; fi
     if grep -q -- "${REUSE_ESP_VSN_SENTINEL}" "${case_config}"; then has_vsn="true"; fi
+    if grep -q -- "${EXTRA_UUID_SENTINEL}" "${case_config}"; then has_xuuid="true"; fi
+    if grep -q -- "${EXTRA_DISK_SENTINEL}" "${case_config}"; then has_xdisk="true"; fi
     if [[ "${has_uuid}" == "true" && -z "${DATA_UUID}" ]]; then
         log_error "Case config uses the --uuid sentinel but no data UUID is available (build the base first)"
         return 1
@@ -626,14 +762,32 @@ inject_sentinels() {
             return 1
         fi
     fi
-    if [[ "${has_uuid}" == "true" || "${has_vsn}" == "true" ]]; then
+    # Cross-disk sentinels (ticket 10): resolved from the base sidecar
+    # (prepare_extra_disk captured them during the base build).
+    if [[ "${has_xuuid}" == "true" ]]; then
+        extra_uuid="$(awk -F= '/^extra_uuid=/{print $2}' "${BASE_STATE}" 2>/dev/null | tail -1)"
+        if [[ -z "${extra_uuid}" ]]; then
+            log_error "Case config uses the extra-disk UUID sentinel but the base sidecar has no extra_uuid (rebuild the base: --rebuild-base)"
+            return 1
+        fi
+    fi
+    if [[ "${has_xdisk}" == "true" ]]; then
+        extra_disk="$(awk -F= '/^extra_disk=/{print $2}' "${BASE_STATE}" 2>/dev/null | tail -1)"
+        if [[ -z "${extra_disk}" ]]; then
+            log_error "Case config uses the extra-disk sentinel but the base sidecar has no extra_disk (rebuild the base: --rebuild-base)"
+            return 1
+        fi
+    fi
+    if [[ "${has_uuid}" == "true" || "${has_vsn}" == "true" || "${has_xuuid}" == "true" || "${has_xdisk}" == "true" ]]; then
         # The sentinels are plain strings with no sed special characters, so
         # a literal substitution is safe. Sentinel-absent substitutions are
         # no-ops.
         sed -e "s|${REUSE_UUID_SENTINEL}|${DATA_UUID}|g" \
             -e "s|${REUSE_ESP_VSN_SENTINEL}|${esp_vsn}|g" \
+            -e "s|${EXTRA_UUID_SENTINEL}|${extra_uuid}|g" \
+            -e "s|${EXTRA_DISK_SENTINEL}|${extra_disk}|g" \
             "${case_config}" > "${output}"
-        log_info "Injected sentinels into case config -> ${output} (data_uuid=${DATA_UUID}, esp_vsn=${esp_vsn})"
+        log_info "Injected sentinels into case config -> ${output} (data_uuid=${DATA_UUID}, esp_vsn=${esp_vsn}, extra_disk=${extra_disk})"
     else
         cp "${case_config}" "${output}"
         log_info "No sentinel in case config; using it as-is -> ${output}"
@@ -652,6 +806,24 @@ assert_marker() {
         log_success "Marker ${MARKER_PATH} is ${status} (as expected)"
     else
         log_error "Marker ${MARKER_PATH} is ${status} (expected ${EXPECT_MARKER})"
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Extra-disk marker oracle (cross-disk case, ticket 10): the /home row lives
+# on the extra disk; the installed system must mount it and see the marker
+# prepared during the base build. The cross-disk case shape is harness-owned
+# (the extra row mounts /home), hence the fixed path.
+# ---------------------------------------------------------------------------
+assert_extra_marker() {
+    local status
+    status=$(ssh_run "${BOOT_PASS}" "${BOOT_USER}@${VM_GUEST_IP}" \
+        "test -f ${EXTRA_MARKER_PATH} && echo PRESENT || echo ABSENT")
+    if [[ "${status}" == "PRESENT" ]]; then
+        log_success "Extra-disk marker ${EXTRA_MARKER_PATH} is PRESENT (as expected)"
+    else
+        log_error "Extra-disk marker ${EXTRA_MARKER_PATH} is ${status} (expected PRESENT)"
         return 1
     fi
 }
@@ -686,6 +858,14 @@ _case_prepare() {
     log_info "Creating overlay: ${CASE_OVERLAY} (backing: ${BASE_IMAGE})"
     rm -f "${CASE_OVERLAY}"
     qemu-img create -f qcow2 -F qcow2 -b "${BASE_IMAGE}" "${CASE_OVERLAY}"
+    # Cross-disk case (ticket 10): attach the cached extra disk after the
+    # primary (virtio order: vda = overlay, vdb = extra). Reset first so a
+    # previous cross-disk case cannot leak into a non-cross-disk case.
+    # shellcheck disable=SC2034  # read by create_vm in the shared harness
+    EXTRA_DISK_FILE=""
+    if [[ "${CROSS_DISK_CASE}" == "true" ]]; then
+        EXTRA_DISK_FILE="${EXTRA_IMAGE}"
+    fi
     # shellcheck disable=SC2034
     DISK_FILE="${CASE_OVERLAY}"
 
@@ -741,6 +921,9 @@ run_case() {
     # is the core assertion of a reuse case.
     verify_boot || { log_error "Case: boot verification failed"; return 1; }
     assert_marker || { log_error "Case: marker oracle failed"; return 1; }
+    if [[ "${CROSS_DISK_CASE}" == "true" ]]; then
+        assert_extra_marker || { log_error "Case: extra-disk marker oracle failed"; return 1; }
+    fi
 
     # Optional swap-active assertion (--assert-swap-active, ticket 08): the
     # installed system must have an active swap device (the swap partition or

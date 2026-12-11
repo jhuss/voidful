@@ -446,13 +446,20 @@ wipe_and_partition() {
 # Reuse-mode partition mapping (read-only). Called INSTEAD of
 # wipe_and_partition() when REUSE_MODE=true. Maps the configured partitions
 # (PART_MOUNTS[i], including the code-appended /swap partition) onto the
-# on-disk partitions positionally (config index i <-> i-th partition of the
-# disk, ascending by partition number) and identity-verifies every partition
-# marked REUSE, strictly, before ANY write:
+# on-disk partitions and identity-verifies every partition marked REUSE,
+# strictly, before ANY write:
 #
-#   1. Partition COUNT must match exactly (on-disk vs configured, swap
-#      included) — a mismatch aborts with both listings.
-#   2. For each REUSE=yes partition:
+#   1. Disk resolution per row (cross-disk REUSE, ticket 10):
+#      - a row without --disk (or --disk == <disk>) is a TARGET-DISK row:
+#        mapped positionally (next target-disk row <-> next on-disk
+#        partition of <disk>, ascending by partition number). The on-disk
+#        partition COUNT must equal the target-disk row count — a mismatch
+#        aborts with both listings.
+#      - a row with --disk pointing at a FOREIGN disk is REUSE-only
+#        (validate_config check 17): resolved by its --uuid identity token
+#        within that disk's partition list (the unique match; zero or
+#        multiple matches abort). Each foreign disk is enumerated once.
+#   2. For each REUSE=yes partition (same-disk or foreign):
 #      a. Filesystem check: on-disk FSTYPE must equal the configured fs
 #         (for REUSE+LUKS partitions, the on-disk fs must be crypto_LUKS;
 #         the inner filesystem is verified when the container is opened —
@@ -460,10 +467,12 @@ wipe_and_partition() {
 #      b. Serial check: on-disk UUID/serial must equal the configured
 #         --uuid, compared case-insensitively with dashes stripped, uniform
 #         across filesystem types (ext4/xfs/btrfs fs UUID, crypto_LUKS
-#         container UUID, vfat volume serial).
-#   3. Non-REUSE partitions are mapped by position only; they are cleared
-#      (wipefs -a) and reformatted in place by format_partitions() /
-#      format_swap_partitions(), so the disk is never re-partitioned.
+#         container UUID, vfat volume serial). For foreign rows the lookup
+#         already applied the same comparison; the generic check re-verifies.
+#   3. Non-REUSE partitions are mapped by position only (target-disk rows;
+#      a foreign row is always REUSE); they are cleared (wipefs -a) and
+#      reformatted in place by format_partitions() / format_swap_partitions(),
+#      so the disk is never re-partitioned.
 #
 # The function never writes to disk: it inspects the disk with lsblk and never
 # touches sfdisk/wipefs/mkfs. One exception — REUSE+LUKS partitions open their
@@ -482,7 +491,9 @@ wipe_and_partition() {
 #   PARTITION_PREFIX   — the partition naming prefix
 #   PART_DEVICES[i]    — device path for PART_MOUNTS[i]. Set from the
 #                        lsblk-enumerated on-disk names (authoritative for
-#                        any disk type), not computed from a naming prefix.
+#                        any disk type and any disk — foreign rows carry
+#                        their foreign device), not computed from a naming
+#                        prefix.
 # ---------------------------------------------------------------------------
 map_partitions_for_reuse() {
     local disk="${1:?map_partitions_for_reuse: disk device required (e.g., /dev/sda)}"
@@ -494,7 +505,13 @@ map_partitions_for_reuse() {
     local mount fs_expected luks reuse uuid_expected serial_norm uuid_norm
     local mapper_name inner_fs
     local failed=0
-    local i
+    local i j
+    # Cross-disk REUSE (ticket 10): per-row --disk override. Rows without
+    # --disk (or --disk == <disk>) are target-disk rows (positional);
+    # foreign rows are REUSE-only, resolved by identity token.
+    local row_disk pos=0 target_rows=0 foreign_count=0
+    local -A foreign_ondisk=()
+    local fresh=() frow fserial matches row_list
 
     disk_base=$(basename "${disk}")
     if ! validate_disk "${disk_base}"; then
@@ -505,6 +522,35 @@ map_partitions_for_reuse() {
     TARGET_DISK="${disk}"
     PARTITION_PREFIX=$(get_partition_prefix "${disk_base}")
     PART_DEVICES=()
+
+    # Classify rows + enumerate each unique foreign disk once (name|fs|
+    # serial rows, ascending by partition number — same enumeration as the
+    # target-disk list below).
+    for ((j = 0; j < num_partitions; j++)); do
+        row_disk="${PART_DISKS[j]:-}"
+        if [[ -z "${row_disk}" || "${row_disk}" == "${disk}" ]]; then
+            target_rows=$((target_rows + 1))
+            continue
+        fi
+        foreign_count=$((foreign_count + 1))
+        if [[ -n "${foreign_ondisk[${row_disk}]+set}" ]]; then
+            continue
+        fi
+        if ! validate_disk "$(basename "${row_disk}")"; then
+            log_error "map_partitions_for_reuse: foreign disk '${row_disk}' validation failed, aborting"
+            return 1
+        fi
+        fresh=()
+        mapfile -t fresh < <(
+            lsblk -Pno NAME,TYPE,FSTYPE,UUID "${row_disk}" 2>/dev/null \
+            | grep 'TYPE="part"' \
+            | sed -E 's/.*NAME="([^"]*)".*FSTYPE="([^"]*)".*UUID="([^"]*)".*/\1|\2|\3/' \
+            | awk -F'|' '{ n = $1; sub(/^.*[^0-9]/, "", n); print n "|" $0 }' \
+            | sort -n -t'|' -k1,1 \
+            | cut -d'|' -f2-
+        )
+        foreign_ondisk["${row_disk}"]=$(printf '%s\n' "${fresh[@]}")
+    done
 
     # Enumerate on-disk partitions ascending by partition number
     # (name|fs|serial). Ascending order is the positional-mapping contract;
@@ -519,32 +565,82 @@ map_partitions_for_reuse() {
         | cut -d'|' -f2-
     )
 
-    log_info "Mapping ${num_partitions} configured partition(s) to on-disk partitions of ${disk} (reuse mode; no writes, REUSE+LUKS containers opened for inner-fs verification)"
+    log_info "Mapping ${num_partitions} configured partition(s) (reuse mode; no writes, REUSE+LUKS containers opened for inner-fs verification): ${target_rows} positional on ${disk}"
+    if [[ "${foreign_count}" -gt 0 ]]; then
+        log_info "Foreign-disk REUSE rows resolved by identity token: ${foreign_count}"
+    fi
 
-    if [ "${#ondisk[@]}" -ne "${num_partitions}" ]; then
-        log_error "map_partitions_for_reuse: partition count mismatch — on-disk=${#ondisk[@]}, config=${num_partitions}"
-        log_error "On-disk partitions (name | fs | serial):"
+    if [ "${#ondisk[@]}" -ne "${target_rows}" ]; then
+        log_error "map_partitions_for_reuse: partition count mismatch on ${disk} — on-disk=${#ondisk[@]}, config target rows=${target_rows} (${foreign_count} foreign-disk REUSE row(s) excluded)"
+        log_error "On-disk partitions of ${disk} (name | fs | serial):"
         for row in "${ondisk[@]}"; do
             log_error "  ${row}"
         done
-        log_error "Config partitions (mount | fs | luks | reuse | uuid):"
+        log_error "Config partitions (mount | fs | luks | reuse | uuid | disk):"
         for ((i = 0; i < num_partitions; i++)); do
-            log_error "  ${PART_MOUNTS[i]} | ${PART_FS[i]:-} | ${PART_LUKS[i]:-} | ${PART_REUSE[i]:-no} | ${PART_UUIDS[i]:-}"
+            log_error "  ${PART_MOUNTS[i]} | ${PART_FS[i]:-} | ${PART_LUKS[i]:-} | ${PART_REUSE[i]:-no} | ${PART_UUIDS[i]:-} | ${PART_DISKS[i]:-${disk}}"
         done
         return 1
     fi
 
     for ((i = 0; i < num_partitions; i++)); do
-        row="${ondisk[i]}"
-        name="${row%%|*}"
-        fs_actual="${row#*|}"
-        fs_actual="${fs_actual%%|*}"
-        serial_actual="${row##*|}"
         mount="${PART_MOUNTS[i]}"
         fs_expected="${PART_FS[i]:-}"
         luks="${PART_LUKS[i]:-no}"
         reuse="${PART_REUSE[i]:-no}"
         uuid_expected="${PART_UUIDS[i]:-}"
+        row_disk="${PART_DISKS[i]:-}"
+
+        # Resolve the row's on-disk partition (name|fs|serial):
+        #  - target-disk row: the next positional entry of the target list
+        #  - foreign row: the unique partition of that disk whose normalized
+        #    identity token matches --uuid
+        serial_norm="${uuid_expected,,}"
+        serial_norm="${serial_norm//-/}"
+        uuid_norm="${uuid_expected,,}"
+        uuid_norm="${uuid_norm//-/}"
+        if [[ -z "${row_disk}" || "${row_disk}" == "${disk}" ]]; then
+            row="${ondisk[pos]}"
+            pos=$((pos + 1))
+        else
+            row_list="${foreign_ondisk[${row_disk}]:-}"
+            row=""
+            matches=0
+            while IFS= read -r frow; do
+                [[ -n "${frow}" ]] || continue
+                fserial="${frow##*|}"
+                fserial="${fserial,,}"
+                fserial="${fserial//-/}"
+                if [[ "${fserial}" == "${serial_norm}" ]]; then
+                    row="${frow}"
+                    matches=$((matches + 1))
+                fi
+            done <<< "${row_list}"
+            if [[ "${matches}" -ne 1 ]]; then
+                if [[ "${matches}" -eq 0 ]]; then
+                    log_error "map_partitions_for_reuse: REUSE mismatch on ${mount} (${row_disk}) — no partition on ${row_disk} with UUID '${uuid_expected}' (on-disk name | fs | serial):"
+                    while IFS= read -r frow; do
+                        [[ -n "${frow}" ]] || continue
+                        log_error "  ${frow}"
+                    done <<< "${row_list}"
+                else
+                    log_error "map_partitions_for_reuse: REUSE mismatch on ${mount} (${row_disk}) — UUID '${uuid_expected}' matches ${matches} partitions on ${row_disk}"
+                fi
+                if [[ "${mode}" == "report" ]]; then
+                    failed=1
+                    continue
+                fi
+                return 1
+            fi
+            # matches == 1: the row is resolved by its identity token; fall
+            # through to the same verification as a same-disk REUSE partition
+            # (fs / LUKS open / inner fs / serial) below.
+        fi
+
+        name="${row%%|*}"
+        fs_actual="${row#*|}"
+        fs_actual="${fs_actual%%|*}"
+        serial_actual="${row##*|}"
 
         PART_DEVICES+=("/dev/${name}")
 

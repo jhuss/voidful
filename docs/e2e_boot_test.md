@@ -402,9 +402,12 @@ overlay is discarded; the base is kept for reuse. The script is
    drops a marker file (`.voidful_marker`) on `/data`, persists the
    stable identity tokens into a sidecar next to the base image —
    `data_uuid` (the backing partition's fs UUID, resolved through
-   `cryptsetup status` for LUKS containers), `luks_hash` (hash of the
    effective base passphrase; LUKS bases only), `esp_vsn` (best-effort,
-   UEFI only) — then powers off. The sidecar is written **last**: a
+   UEFI only), `extra_uuid` / `extra_disk` / `extra_pass_hash` (cross-disk
+   cases, ticket 10 — the extra VM disk's `crypto_LUKS` container UUID,
+   its device name, and the passphrase hash; the extra disk is prepared in
+   the guest by `prepare_extra_disk` after the base's verify_boot) — then
+   powers off. The sidecar is written **last**: a
    base whose image exists but whose sidecar is missing or malformed is
    deleted and rebuilt automatically (no manual cleanup needed).
 2. **Cached base**: when the image + a valid sidecar exist, the base is
@@ -440,6 +443,21 @@ marker at `/data/.voidful_marker` after the case: `present` proves the
 partition was never touched); `absent` is for cases where `/data` is
 non-`REUSE` (wiped + reformatted in place, e.g. the self-demo).
 
+**Cross-disk case (ticket 10)**
+
+A case config may declare a REUSE row on a **second disk**: `--disk
+__VOIDFUL_EXTRA_DISK__` plus `--uuid __VOIDFUL_EXTRA_UUID__` on that row.
+The harness attaches a cached extra qcow2 (keyed by `BASE_KEY`, prepared
+during the base build: one GPT partition, LUKS, btrfs `@home`, plus the
+marker file) as the VM's second disk, and the sentinel placeholders are
+replaced from the base sidecar. The positive case (`configs/reuse-crossdisk.conf`)
+additionally asserts the extra-disk marker oracle automatically (the
+marker must be PRESENT at `/home/.voidful_marker` on the installed
+system — proving foreign mapping → crypttab/fstab → boot → mount). The
+negative case (`configs/reuse-crossdisk-bad-uuid.conf`, run with
+`--expect-fail --expect-error "no partition on"`) asserts the mapping
+aborts before any write.
+
 **Usage**
 
 ```bash
@@ -462,6 +480,12 @@ non-`REUSE` (wiped + reformatted in place, e.g. the self-demo).
 ./tests/qemu_reuse_test.sh --iso /path/to/void-live-x86_64-base.iso \
     --base-config configs/reuse-base.conf --case-config configs/reuse-fresh.conf \
     --expect-marker absent
+
+# Cross-disk case (ticket 10): /home REUSEd from a second disk
+./tests/qemu_reuse_test.sh --iso /path/to/void-live-x86_64-base.iso \
+    --base-config configs/reuse-base.conf \
+    --case-config configs/reuse-crossdisk.conf \
+    --expect-marker present
 ```
 
 **Options**
